@@ -739,18 +739,13 @@ class TestGreyCloudAsyncClientGenerateContentStream:
             side_effect=lambda *a, **kw: _mock_stream_awaitable(mock_chunk)
         )
 
-        async def fake_call_with_limits(token_est, coro):
-            return await coro
-
         with patch(
             "greycloud.async_client.create_client", return_value=mock_async_genai_client
         ):
             client = GreyCloudAsyncClient(async_sample_config)
+            real_limits = client.rate_limiter.limits
             with patch.object(
-                client.rate_limiter,
-                "call_with_limits",
-                new_callable=AsyncMock,
-                side_effect=fake_call_with_limits,
+                client.rate_limiter, "limits", side_effect=real_limits
             ) as mock_limiter:
                 contents = [
                     types.Content(role="user", parts=[types.Part.from_text(text="Hi")])
@@ -1418,19 +1413,25 @@ class TestGreyCloudAsyncClientAuthError:
 
             auth_errors = [
                 Exception("401 Unauthorized"),
-                Exception("403 Forbidden"),
                 Exception("authentication failed"),
                 Exception("token expired"),
-                Exception("permission denied"),
             ]
 
             for error in auth_errors:
                 assert client._is_authentication_error(error) is True
 
+            # 403 / permission denied: authenticated but not authorized —
+            # no re-login fixes it, so it must not trigger re-auth (0.6.0).
+            # "Deadline expired" and a project id containing "403" are the
+            # substring false positives of the pre-0.6.0 matcher.
             non_auth_errors = [
                 Exception("Network error"),
                 Exception("Timeout"),
                 ValueError("Invalid input"),
+                Exception("403 Forbidden"),
+                Exception("permission denied"),
+                Exception("504 Deadline expired"),
+                Exception("404 NOT_FOUND: projects/acme-403-prod/models/x"),
             ]
 
             for error in non_auth_errors:

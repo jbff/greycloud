@@ -72,34 +72,79 @@ def is_reauth_trigger(error_str: str) -> bool:
     return any(marker in error_str for marker in REAUTH_TRIGGER_MARKERS)
 
 
-AUTH_ERROR_MARKERS = (
-    "401",
-    "unauthorized",
-    "403",
-    "forbidden",
-    "authentication",
-    "credential",
-    "token expired",
-    "token invalid",
-    "invalid token",
-    "expired token",
-    "expired",
-    "unauthenticated",
-    "permission denied",
-    "reauth",
-    "reauthentication",
-    "application-default",
-    "gcloud auth application-default login",
-    "invalid_grant",  # OAuth error
-    "invalid_credentials",
-    "access_denied",
-    "insufficient_permission",
-)
+# Auth classification lives in greycloud.errors (structured status first,
+# narrow phrases last). These names are kept for backward compatibility.
+from .errors import AUTH_ERROR_PHRASES as AUTH_ERROR_MARKERS  # noqa: E402
 
 
 def is_auth_error_message(combined_error: str) -> bool:
-    """True when an error's string form looks authentication-related."""
+    """True when a (lowercased) error string looks authentication-related."""
     return any(marker in combined_error for marker in AUTH_ERROR_MARKERS)
+
+
+# Lifetime GreyCloud assumes for a token minted by `gcloud auth
+# print-access-token`. gcloud issues 1 h tokens; refreshing a little early
+# keeps a long-lived client (e.g. polling ``client.interactions``) from ever
+# sending an expired token.
+_GCLOUD_TOKEN_LIFETIME_SECONDS = 50 * 60
+
+
+def _gcloud_print_access_token(sa_email: Optional[str] = None) -> str:
+    """Run ``gcloud auth print-access-token`` (optionally impersonating)."""
+    cmd = ["gcloud", "auth", "print-access-token"]
+    if sa_email:
+        cmd += ["--impersonate-service-account", sa_email]
+    return subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE).strip()
+
+
+if HAS_GOOGLE_AUTH:
+    from google.auth.credentials import Credentials as _BaseCredentials
+
+    class GcloudTokenCredentials(_BaseCredentials):
+        """google-auth Credentials backed by ``gcloud auth print-access-token``.
+
+        Used when Application Default Credentials are unavailable but the
+        gcloud CLI is logged in. Calls ``super().__init__()`` so every
+        attribute google-auth and google-genai read (``quota_project_id``,
+        ``expiry``, ...) exists, and carries a real expiry so the SDK
+        re-mints the token through :meth:`refresh` before it lapses.
+        """
+
+        def __init__(
+            self,
+            access_token: str,
+            sa_email: Optional[str] = None,
+            lifetime_seconds: int = _GCLOUD_TOKEN_LIFETIME_SECONDS,
+        ):
+            super().__init__()
+            self._sa_email = sa_email
+            self._lifetime_seconds = lifetime_seconds
+            self._set_token(access_token)
+
+        def _set_token(self, access_token: str) -> None:
+            import datetime
+
+            self.token = access_token
+            # google-auth compares expiry against a naive UTC "now".
+            self.expiry = datetime.datetime.now(datetime.timezone.utc).replace(
+                tzinfo=None
+            ) + datetime.timedelta(seconds=self._lifetime_seconds)
+
+        def refresh(self, request) -> None:  # noqa: ARG002 - google-auth API
+            try:
+                token = _gcloud_print_access_token(self._sa_email)
+            except (subprocess.CalledProcessError, FileNotFoundError) as e:
+                from google.auth.exceptions import RefreshError
+
+                raise RefreshError(
+                    "Failed to refresh the gcloud access token. Run "
+                    "`gcloud auth login` (or `gcloud auth application-default "
+                    "login`) and retry."
+                ) from e
+            self._set_token(token)
+
+else:  # pragma: no cover - google-auth is a hard dependency of google-genai
+    GcloudTokenCredentials = None  # type: ignore[assignment,misc]
 
 
 def get_credentials(
@@ -171,6 +216,7 @@ def get_credentials(
 
         # Fallback: ask gcloud to mint an access token
         if credentials is None:
+            token_sa_email = sa_email
             try:
                 if sa_email:
                     # Try impersonation via gcloud
@@ -253,6 +299,7 @@ def get_credentials(
                     "not found" in error_str or "gaia id not found" in error_str
                 ):
                     # Service account doesn't exist, try without impersonation
+                    token_sa_email = None
                     try:
                         token = subprocess.check_output(
                             [
@@ -277,31 +324,10 @@ def get_credentials(
                     "Failed to acquire OAuth credentials. Ensure you're logged into gcloud."
                 ) from e
 
-            # Wrap the raw token in a minimal Credentials object.
-            from google.auth.credentials import Credentials as _Credentials
-
-            class _StaticTokenCredentials(_Credentials):
-                def __init__(self, access_token: str):
-                    # Don't call super().__init__() as it tries to set token property
-                    # Instead, set the internal _token attribute directly
-                    self._token = access_token
-
-                @property
-                def expired(self):
-                    return False
-
-                @property
-                def valid(self):
-                    return True
-
-                @property
-                def token(self):
-                    return self._token
-
-                def refresh(self, request):
-                    pass
-
-            credentials = _StaticTokenCredentials(token)
+            # Wrap the raw token in Credentials that know how to re-mint it.
+            # When the SA was not found and we fell back to the user's own
+            # token, refresh must not impersonate either.
+            credentials = GcloudTokenCredentials(token, sa_email=token_sa_email)
 
         return credentials
 

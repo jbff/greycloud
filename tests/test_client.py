@@ -948,19 +948,25 @@ class TestGreyCloudClient:
 
             auth_errors = [
                 Exception("401 Unauthorized"),
-                Exception("403 Forbidden"),
                 Exception("authentication failed"),
                 Exception("token expired"),
-                Exception("permission denied"),
             ]
 
             for error in auth_errors:
                 assert client._is_authentication_error(error) is True
 
+            # 403 / permission denied: authenticated but not authorized —
+            # no re-login fixes it, so it must not trigger re-auth (0.6.0).
+            # "Deadline expired" and a project id containing "403" are the
+            # substring false positives of the pre-0.6.0 matcher.
             non_auth_errors = [
                 Exception("Network error"),
                 Exception("Timeout"),
                 ValueError("Invalid input"),
+                Exception("403 Forbidden"),
+                Exception("permission denied"),
+                Exception("504 Deadline expired"),
+                Exception("404 NOT_FOUND: projects/acme-403-prod/models/x"),
             ]
 
             for error in non_auth_errors:

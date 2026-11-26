@@ -18,6 +18,7 @@ import asyncio
 import html as _html
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -314,6 +315,19 @@ def _shape_results(data: dict, max_chars: int) -> List[GroundingSource]:
     return sources
 
 
+# Credentials reused across searches, keyed by (project_id, sa_email,
+# use_api_key, api_key_file). Guarded by a lock because sync searches can run
+# from several threads and async searches run _build_headers in a worker
+# thread.
+_CREDENTIALS_CACHE: dict = {}
+_CREDENTIALS_LOCK = threading.Lock()
+
+
+def _clear_credentials_cache() -> None:
+    """Drop cached grounding credentials (tests, credential rotation)."""
+    _CREDENTIALS_CACHE.clear()
+
+
 def _build_headers(config: GreyCloudConfig) -> Tuple[Optional[dict], Optional[str]]:
     """Resolve auth headers for a Discovery Engine search call.
 
@@ -325,33 +339,44 @@ def _build_headers(config: GreyCloudConfig) -> Tuple[Optional[dict], Optional[st
     Returns ``(headers, None)`` on success or ``(None, error_message)`` on
     failure; callers must treat the latter as a search failure and return ``[]``.
     """
-    try:
-        creds = get_credentials(
-            project_id=getattr(config, "project_id", ""),
-            sa_email=getattr(config, "sa_email", None),
-            use_api_key=bool(getattr(config, "use_api_key", False)),
-            api_key_file=getattr(config, "api_key_file", "GOOGLE_CLOUD_API_KEY"),
-            auto_reauth=bool(getattr(config, "auto_reauth", False)),
-        )
-    except Exception as e:  # noqa: BLE001 - must never raise to the caller
-        return None, f"failed to resolve credentials: {e}"
+    use_api_key = bool(getattr(config, "use_api_key", False))
+    cache_key = (
+        getattr(config, "project_id", ""),
+        getattr(config, "sa_email", None),
+        use_api_key,
+        getattr(config, "api_key_file", "GOOGLE_CLOUD_API_KEY"),
+    )
+    creds = None if use_api_key else _CREDENTIALS_CACHE.get(cache_key)
+    if creds is None:
+        try:
+            creds = get_credentials(
+                project_id=cache_key[0],
+                sa_email=cache_key[1],
+                use_api_key=use_api_key,
+                api_key_file=cache_key[3],
+                auto_reauth=bool(getattr(config, "auto_reauth", False)),
+            )
+        except Exception as e:  # noqa: BLE001 - must never raise to the caller
+            return None, f"failed to resolve credentials: {e}"
 
-    if getattr(config, "use_api_key", False):
+    if use_api_key:
         return {"x-goog-api-key": creds}, None
 
     try:
-        # Refresh only when needed: google.auth.default() returns a module-cached
-        # credentials object, and each refresh of impersonated credentials mints
-        # a fresh token (one IAM call), so refreshing a still-valid token on
-        # every search wastes a metadata-server hit / refresh-token grant.
-        # _StaticTokenCredentials sets ``token`` and ``expired=False``, so this
-        # guard is a no-op there.
+        # Reuse one credentials object per (project, SA, auth mode) and
+        # refresh only when needed. get_credentials builds a new, token-less
+        # object on every call, so before 0.6.0 every search paid a full token
+        # mint (an IAM round trip under impersonation, or a gcloud
+        # subprocess).
         from google.auth.transport.requests import Request
 
-        if creds.token is None or getattr(creds, "expired", True):
-            creds.refresh(Request())
-        token = creds.token
+        with _CREDENTIALS_LOCK:
+            if creds.token is None or getattr(creds, "expired", True):
+                creds.refresh(Request())
+            token = creds.token
+        _CREDENTIALS_CACHE[cache_key] = creds
     except Exception as e:  # noqa: BLE001 - must never raise to the caller
+        _CREDENTIALS_CACHE.pop(cache_key, None)
         return None, f"failed to obtain access token: {e}"
 
     headers = {
@@ -675,7 +700,10 @@ async def _asearch_sources_once(
     timeout: float,
 ) -> Tuple[List[GroundingSource], bool]:
     """Async twin of :func:`_search_sources_once` (same contract)."""
-    headers, auth_error = _build_headers(config)
+    # Credential resolution / token refresh is blocking I/O (ADC, an IAM
+    # call under impersonation, or a gcloud subprocess): keep it off the
+    # event loop.
+    headers, auth_error = await asyncio.to_thread(_build_headers, config)
     if auth_error:
         logger.warning("asearch_sources: %s", auth_error)
         return [], False

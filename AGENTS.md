@@ -143,7 +143,7 @@ The logic is contained within five main modules in `greycloud/`:
 | Variable | Purpose |
 |----------|---------|
 | `PROJECT_ID` or `GCP_PROJECT` | GCP project ID (required) |
-| `LOCATION` or `GCP_LOCATION` | Default region (default: `us-east4`) |
+| `LOCATION` or `GCP_LOCATION` | Default location (default: `global`) |
 | `USE_API_KEY` | Use API key auth instead of OAuth |
 | `SA_EMAIL` | Service account email for impersonation |
 | `BATCH_GCS_BUCKET` | GCS bucket for batch operations |

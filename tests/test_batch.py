@@ -426,8 +426,12 @@ class TestGreyCloudBatch:
                 uploaded = mock_blob.upload_from_string.call_args[0][0]
                 req = json.loads(uploaded)["request"]
                 gen_cfg = req["generationConfig"]
-                # Only temperature should be present, not nulls for other fields
-                assert gen_cfg == {"temperature": 0.5}
+                # No nulls for unset fields. maxOutputTokens comes from the
+                # config default (0.6.0: batch honors config-level settings).
+                assert gen_cfg == {
+                    "temperature": 0.5,
+                    "maxOutputTokens": sample_config.max_output_tokens,
+                }
 
     @pytest.mark.batch
     @patch("greycloud.batch.GCS_AVAILABLE", True)

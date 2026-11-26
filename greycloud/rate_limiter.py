@@ -6,7 +6,9 @@ limits to stay within Vertex AI quotas.
 """
 
 import asyncio
+import contextlib
 import logging
+from typing import AsyncIterator
 
 from aiolimiter import AsyncLimiter
 
@@ -22,7 +24,8 @@ class VertexRateLimiter:
     - TPM: tokens per minute (token bucket with weighted acquisition)
     - Concurrency: max active requests (semaphore)
 
-    Default baselines are for Tier 1/2 us-east4 quotas.
+    Default baselines are conservative Tier 1/2 quotas; size them to your
+    project's actual Vertex AI quota.
     """
 
     def __init__(self, rpm: int = 60, tpm: int = 250_000, max_concurrency: int = 10):
@@ -47,6 +50,18 @@ class VertexRateLimiter:
         Raises:
             Whatever the underlying API call raises.
         """
+        async with self.limits(prompt_tokens_est):
+            return await api_call_coro
+
+    @contextlib.asynccontextmanager
+    async def limits(self, prompt_tokens_est: int) -> AsyncIterator[None]:
+        """Acquire RPM, TPM and a concurrency slot for the ``async with`` body.
+
+        The concurrency slot is held until the block exits, so wrap the
+        *whole* lifetime of a streaming response (creation and iteration) in
+        it — the SDK's streams are lazy and only send the request once
+        iterated.
+        """
         await self._rpm_limiter.acquire()
         # Clamp the TPM acquisition to the bucket capacity: a single request
         # cannot be split, so one whose estimate exceeds the per-minute budget
@@ -59,7 +74,7 @@ class VertexRateLimiter:
         # server's real TPM quota is enforced by Vertex itself.
         await self._tpm_limiter.acquire(min(prompt_tokens_est, self.tpm))
         async with self._semaphore:
-            return await api_call_coro
+            yield
 
     async def reconcile_usage(self, estimated_tokens: int, actual_tokens: int) -> None:
         """Reconcile actual token consumption (including thoughts) with TPM

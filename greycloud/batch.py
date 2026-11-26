@@ -3,7 +3,9 @@ Batch processing utilities for GreyCloud
 """
 
 import json
+import logging
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Union
@@ -21,11 +23,100 @@ except ImportError:
     GCS_AVAILABLE = False
 
 from .config import GreyCloudConfig, is_gemini_4
-from .auth import create_client
+from .auth import create_client, get_credentials
+
+logger = logging.getLogger(__name__)
+
+# GenerateContentConfig fields that are top-level GenerateContentRequest
+# fields in the Vertex REST schema (not part of generationConfig).
+_REQUEST_LEVEL_FIELDS = {
+    "systemInstruction": "systemInstruction",
+    "safetySettings": "safetySettings",
+    "tools": "tools",
+    "toolConfig": "toolConfig",
+    "cachedContent": "cachedContent",
+    "modelArmorConfig": "modelArmorConfig",
+}
+
+# Client-side SDK options with no REST equivalent, plus labels (Vertex batch
+# rejects numeric string label values, so they are never forwarded).
+_SDK_ONLY_FIELDS = {
+    "httpOptions",
+    "automaticFunctionCalling",
+    "automaticContinuation",
+    "shouldReturnHttpResponse",
+    "labels",
+}
+
+
+def _to_jsonable(value: Any) -> Any:
+    """Convert SDK pydantic objects (and containers of them) to REST JSON.
+
+    Uses the SDK's own camelCase aliases and base64 bytes encoding, so
+    ``FileData``, ``InlineData``, ``FunctionCall``, ``Schema``,
+    ``SafetySetting``, ``Tool`` ... serialize the way the REST API expects.
+    """
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if isinstance(value, dict):
+        return {k: _to_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_jsonable(v) for v in value]
+    if hasattr(value, "value") and not isinstance(value, (str, int, float, bool)):
+        return value.value  # enums
+    return value
+
+
+def _system_instruction_to_content(sys_instr: Any) -> Optional[Dict[str, Any]]:
+    """Normalize any accepted system_instruction shape to a REST Content."""
+    if not sys_instr:
+        return None
+    sys_instr = _to_jsonable(sys_instr)
+    if isinstance(sys_instr, str):
+        parts = [{"text": sys_instr}]
+    elif isinstance(sys_instr, dict):
+        if "parts" in sys_instr:
+            return {
+                "role": sys_instr.get("role") or "user",
+                "parts": sys_instr["parts"],
+            }
+        parts = [sys_instr]
+    elif isinstance(sys_instr, list):
+        parts = [{"text": p} if isinstance(p, str) else p for p in sys_instr]
+    else:
+        return None
+    return {"role": "user", "parts": parts} if parts else None
+
+
+def _content_to_jsonable(content: Any) -> Any:
+    """Serialize one request content (Content, dict, or str) for JSONL."""
+    if isinstance(content, str):
+        return {"role": "user", "parts": [{"text": content}]}
+    return _to_jsonable(content)
+
+
+def _unique_suffix() -> str:
+    """Timestamp plus a random component, unique across same-second calls."""
+    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}"
+
+
+def _location_from_job_name(job_name: Optional[str]) -> Optional[str]:
+    """Extract ``{location}`` from ``projects/p/locations/{location}/...``."""
+    if not job_name:
+        return None
+    parts = job_name.split("/")
+    try:
+        return parts[parts.index("locations") + 1] or None
+    except (ValueError, IndexError):
+        return None
 
 
 class GreyCloudBatch:
     """Batch processing client for Vertex AI"""
+
+    # monitor_batch_job gives up after this many poll rounds in a row in which
+    # no location returned the job.
+    MAX_CONSECUTIVE_POLL_FAILURES = 5
 
     def __init__(self, config: Optional[GreyCloudConfig] = None):
         """
@@ -82,21 +173,37 @@ class GreyCloudBatch:
             )
 
         if self._storage_client is None:
-            # Get credentials from the genai client if available
-            credentials = None
-            if not self.config.use_api_key and self.client:
-                # Try to get credentials from the client
-                if hasattr(self.client, "_credentials"):
-                    credentials = self.client._credentials
-
-            if credentials:
-                self._storage_client = storage.Client(
-                    project=self.config.project_id, credentials=credentials
-                )
-            else:
+            if self.config.use_api_key:
+                # API keys do not authenticate GCS; use ambient credentials.
                 self._storage_client = storage.Client(project=self.config.project_id)
+            else:
+                self._storage_client = storage.Client(
+                    project=self.config.project_id,
+                    credentials=self._resolve_credentials(),
+                )
 
         return self._storage_client
+
+    def _resolve_credentials(self):
+        """google-auth credentials GreyCloud resolved for this config.
+
+        Reuses the credentials inside the genai client (so SA impersonation
+        and the gcloud fallback apply to GCS too) and resolves them directly
+        if the SDK does not expose them. Before 0.6.0 this read
+        ``genai.Client._credentials``, which in google-genai 2.34 is not the
+        google-auth credentials, so GCS silently fell back to plain ADC.
+        """
+        api_client = getattr(self.client, "_api_client", None)
+        credentials = getattr(api_client, "_credentials", None)
+        if credentials is None:
+            credentials = get_credentials(
+                project_id=self.config.project_id,
+                sa_email=self.config.sa_email,
+                use_api_key=False,
+                api_key_file=self.config.api_key_file,
+                auto_reauth=self.config.auto_reauth,
+            )
+        return credentials
 
     def upload_file_to_gcs(
         self,
@@ -250,219 +357,19 @@ class GreyCloudBatch:
                 "bucket_name must be provided or set in config.batch_gcs_bucket"
             )
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        blob_name = f"batch_requests/batch_{timestamp}.jsonl"
+        blob_name = f"batch_requests/batch_{_unique_suffix()}.jsonl"
 
-        # Convert requests to JSONL format
         # Vertex AI batch uses the REST GenerateContentRequest schema:
-        #   contents, generationConfig, systemInstruction, safetySettings, labels
-        # Field names must be camelCase (REST API convention).
-        jsonl_lines = []
-        for request in batch_requests:
-            # Convert contents to serializable format
-            contents_serializable = []
-            for content in request.contents:
-                if isinstance(content, dict):
-                    contents_serializable.append(content)
-                else:
-                    content_dict = {"role": content.role}
-                    if hasattr(content, "parts") and content.parts:
-                        parts_list = []
-                        for part in content.parts:
-                            if isinstance(part, dict):
-                                parts_list.append(part)
-                            elif hasattr(part, "text") and part.text is not None:
-                                parts_list.append({"text": part.text})
-                            elif (
-                                hasattr(part, "file_data")
-                                and part.file_data is not None
-                            ):
-                                parts_list.append({"fileData": part.file_data})
-                        content_dict["parts"] = parts_list
-                    contents_serializable.append(content_dict)
-
-            request_inner = {
-                "model": request.model,
-                "contents": contents_serializable,
-            }
-
-            # Direct uploads (no job-level model kwarg) fall back to
-            # config.model so G4 sanitization applies exactly as it does
-            # through create_batch_job.
-            effective_model = request.model or model or self.config.model
-            gemini_4 = is_gemini_4(effective_model or "")
-
-            # Serialize generationConfig (camelCase field names, omit None values)
-            if request.config:
-                if isinstance(request.config, dict):
-                    cfg_dict = dict(request.config)
-                    if gemini_4:
-                        for key in ("cachedContent", "cached_content"):
-                            if cfg_dict.pop(key, None):
-                                raise ValueError(
-                                    f"Model {effective_model} does not support explicit "
-                                    "cached_content. Gemini 4 models rely entirely on automatic "
-                                    "implicit durable caching in Vertex AI."
-                                )
-                        cfg_dict.pop("temperature", None)
-                        cfg_dict.pop("topP", None)
-                        cfg_dict.pop("top_p", None)
-                        cfg_dict.pop("topK", None)
-                        cfg_dict.pop("top_k", None)
-                        cfg_dict.pop("frequencyPenalty", None)
-                        cfg_dict.pop("frequency_penalty", None)
-                        cfg_dict.pop("presencePenalty", None)
-                        cfg_dict.pop("presence_penalty", None)
-                        for tc_key in ("thinkingConfig", "thinking_config"):
-                            if tc_key in cfg_dict and isinstance(
-                                cfg_dict[tc_key], dict
-                            ):
-                                tc = dict(cfg_dict[tc_key])
-                                if (
-                                    tc.get("thinkingBudget") is not None
-                                    or tc.get("thinking_budget") is not None
-                                ):
-                                    raise ValueError(
-                                        "Gemini 4 does not support thinking_budget; "
-                                        "use thinkingLevel instead."
-                                    )
-                                level = tc.get("thinkingLevel")
-                                if level is None:
-                                    level = tc.get("thinking_level")
-                                if level is not None:
-                                    # Same validation/normalization as the
-                                    # client builders: enum values resolve via
-                                    # .value, MINIMAL is rejected, and only
-                                    # LOW/MEDIUM/HIGH survive (uppercased).
-                                    if hasattr(level, "value"):
-                                        level = level.value
-                                    level_str = str(level).upper()
-                                    if level_str == "MINIMAL":
-                                        raise ValueError(
-                                            "Gemini 4 does not support "
-                                            "thinking_level='MINIMAL'; choose "
-                                            "from LOW, MEDIUM, HIGH."
-                                        )
-                                    if level_str not in ("LOW", "MEDIUM", "HIGH"):
-                                        raise ValueError(
-                                            f"Invalid thinking_level '{level_str}' "
-                                            "for Gemini 4; choose from LOW, "
-                                            "MEDIUM, HIGH."
-                                        )
-                                    # Normalize the value in place, keeping the
-                                    # caller's key spelling (camelCase or
-                                    # snake_case) intact.
-                                    if tc.get("thinkingLevel") is not None:
-                                        tc["thinkingLevel"] = level_str
-                                    if tc.get("thinking_level") is not None:
-                                        tc["thinking_level"] = level_str
-                                cfg_dict[tc_key] = tc
-                    request_inner["generationConfig"] = cfg_dict
-                else:
-                    gen_config = {}
-                    cfg = request.config
-                    if gemini_4 and getattr(cfg, "cached_content", None):
-                        raise ValueError(
-                            f"Model {effective_model} does not support explicit "
-                            "cached_content. Gemini 4 models rely entirely on automatic "
-                            "implicit durable caching in Vertex AI."
-                        )
-                    if not gemini_4:
-                        if getattr(cfg, "temperature", None) is not None:
-                            gen_config["temperature"] = cfg.temperature
-                        if getattr(cfg, "top_p", None) is not None:
-                            gen_config["topP"] = cfg.top_p
-                        if getattr(cfg, "top_k", None) is not None:
-                            gen_config["topK"] = cfg.top_k
-                    if getattr(cfg, "max_output_tokens", None) is not None:
-                        gen_config["maxOutputTokens"] = cfg.max_output_tokens
-                    if getattr(cfg, "candidate_count", None) is not None:
-                        gen_config["candidateCount"] = cfg.candidate_count
-                    if getattr(cfg, "stop_sequences", None):
-                        gen_config["stopSequences"] = cfg.stop_sequences
-                    if getattr(cfg, "response_mime_type", None) is not None:
-                        gen_config["responseMimeType"] = cfg.response_mime_type
-                    if getattr(cfg, "response_schema", None) is not None:
-                        gen_config["responseSchema"] = cfg.response_schema
-                    if getattr(cfg, "seed", None) is not None:
-                        gen_config["seed"] = cfg.seed
-                    # thinkingConfig is nested inside generationConfig
-                    thinking = getattr(cfg, "thinking_config", None)
-                    if thinking is not None:
-                        if (
-                            gemini_4
-                            and getattr(thinking, "thinking_budget", None) is not None
-                        ):
-                            raise ValueError(
-                                "Gemini 4 does not support thinking_budget; "
-                                "use thinkingLevel instead."
-                            )
-                        tc = {}
-                        if (
-                            not gemini_4
-                            and getattr(thinking, "thinking_budget", None) is not None
-                        ):
-                            tc["thinkingBudget"] = thinking.thinking_budget
-                        if getattr(thinking, "thinking_level", None) is not None:
-                            tl = thinking.thinking_level
-                            if hasattr(tl, "value"):
-                                tl = tl.value
-                            if gemini_4:
-                                level_str = str(tl).upper()
-                                if level_str == "MINIMAL":
-                                    raise ValueError(
-                                        "Gemini 4 does not support "
-                                        "thinking_level='MINIMAL'; choose from "
-                                        "LOW, MEDIUM, HIGH."
-                                    )
-                                if level_str not in ("LOW", "MEDIUM", "HIGH"):
-                                    raise ValueError(
-                                        f"Invalid thinking_level '{level_str}' "
-                                        "for Gemini 4; choose from LOW, MEDIUM, "
-                                        "HIGH."
-                                    )
-                                tc["thinkingLevel"] = level_str
-                            else:
-                                tc["thinkingLevel"] = str(tl)
-                        if getattr(thinking, "include_thoughts", None) is not None:
-                            tc["includeThoughts"] = thinking.include_thoughts
-                        if tc:
-                            gen_config["thinkingConfig"] = tc
-                    if gen_config:
-                        request_inner["generationConfig"] = gen_config
-
-                    # systemInstruction is a top-level request field, not inside generationConfig
-                    sys_instr = getattr(cfg, "system_instruction", None)
-                    if sys_instr:
-                        si_parts = []
-                        if isinstance(sys_instr, str):
-                            si_parts = [{"text": sys_instr}]
-                        elif isinstance(sys_instr, list):
-                            for p in sys_instr:
-                                if isinstance(p, str):
-                                    si_parts.append({"text": p})
-                                elif hasattr(p, "text") and p.text is not None:
-                                    si_parts.append({"text": p.text})
-                                elif isinstance(p, dict):
-                                    si_parts.append(p)
-                        if si_parts:
-                            request_inner["systemInstruction"] = {
-                                "role": "user",
-                                "parts": si_parts,
-                            }
-
-                    # safetySettings
-                    safety = getattr(cfg, "safety_settings", None)
-                    if safety:
-                        request_inner["safetySettings"] = safety
-
-            request_dict = {"request": request_inner}
-            # NOTE: InlinedRequest.metadata is NOT forwarded to the batch request.
-            # Vertex batch's GenerateContentRequest.labels field rejects numeric
-            # string values (parses them as integers, then fails proto validation).
-            # Use prompt-embedded ID tags (e.g. [SLICE_ID:...]) for request matching.
-
-            jsonl_lines.append(json.dumps(request_dict))
+        #   contents, generationConfig, systemInstruction, safetySettings,
+        #   tools, toolConfig, cachedContent — camelCase field names.
+        jsonl_lines = [
+            json.dumps({"request": self._serialize_batch_request(request, model)})
+            for request in batch_requests
+        ]
+        # NOTE: InlinedRequest.metadata / config.labels are NOT forwarded.
+        # Vertex batch's GenerateContentRequest.labels field rejects numeric
+        # string values (parses them as integers, then fails proto validation).
+        # Use prompt-embedded ID tags (e.g. [SLICE_ID:...]) for request matching.
 
         jsonl_text = "\n".join(jsonl_lines)
 
@@ -475,6 +382,167 @@ class GreyCloudBatch:
         )
 
         return gcs_uri
+
+    def _serialize_batch_request(
+        self, request: types.InlinedRequest, job_model: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Serialize one InlinedRequest to a REST GenerateContentRequest dict.
+
+        Every part type (text, inline_data, file_data, function calls and
+        responses, ...) and every GenerateContentConfig field is serialized
+        through the SDK's own camelCase JSON form. Request-level fields
+        (systemInstruction, safetySettings, tools, toolConfig, cachedContent)
+        are lifted out of generationConfig; client-only SDK options and
+        labels are dropped. The config-level max_output_tokens and thinking
+        settings (with the Gemini 4 defaults) fill in whatever the request
+        leaves unset, exactly as the online clients do.
+        """
+        # The job runs on the job-level model, so sanitize for it; a
+        # per-request model only matters for direct uploads with no job model.
+        effective_model = job_model or request.model or self.config.model
+        if job_model and request.model and request.model != job_model:
+            logger.warning(
+                "Batch request model %r differs from the job model %r; the "
+                "job model is used for the whole job.",
+                request.model,
+                job_model,
+            )
+        gemini_4 = is_gemini_4(effective_model or "")
+
+        request_inner: Dict[str, Any] = {}
+        if request.model:
+            request_inner["model"] = request.model
+        request_inner["contents"] = [
+            _content_to_jsonable(c) for c in (request.contents or [])
+        ]
+
+        gen_config: Dict[str, Any] = {}
+        cfg = request.config
+        if cfg is not None:
+            if isinstance(cfg, dict):
+                # A dict config is a raw generationConfig (historical
+                # contract); SDK objects inside it are still serialized.
+                gen_config = _to_jsonable(dict(cfg))
+            else:
+                dumped = _to_jsonable(cfg)
+                for key in list(dumped):
+                    if key in _SDK_ONLY_FIELDS:
+                        dumped.pop(key)
+                    elif key in _REQUEST_LEVEL_FIELDS:
+                        value = dumped.pop(key)
+                        if key == "systemInstruction":
+                            value = _system_instruction_to_content(value)
+                        if key == "cachedContent" and gemini_4 and value:
+                            raise ValueError(
+                                f"Model {effective_model} does not support explicit "
+                                "cached_content. Gemini 4 models rely entirely on automatic "
+                                "implicit durable caching in Vertex AI."
+                            )
+                        if value not in (None, [], {}):
+                            request_inner[_REQUEST_LEVEL_FIELDS[key]] = value
+                gen_config = dumped
+
+        self._apply_config_defaults(gen_config, gemini_4)
+        self._sanitize_generation_config(gen_config, gemini_4, effective_model)
+        if gen_config:
+            request_inner["generationConfig"] = gen_config
+        return request_inner
+
+    def _apply_config_defaults(
+        self, gen_config: Dict[str, Any], gemini_4: bool
+    ) -> None:
+        """Fill config-level output/thinking settings the request left unset."""
+
+        def _has(d: Dict[str, Any], camel: str, snake: str) -> bool:
+            return d.get(camel) is not None or d.get(snake) is not None
+
+        if not _has(gen_config, "maxOutputTokens", "max_output_tokens"):
+            if self.config.max_output_tokens is not None:
+                gen_config["maxOutputTokens"] = self.config.max_output_tokens
+
+        tc_key = next(
+            (k for k in ("thinkingConfig", "thinking_config") if k in gen_config),
+            None,
+        )
+        existing = gen_config.get(tc_key) if tc_key else None
+        tc: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+
+        if gemini_4:
+            if not _has(tc, "thinkingLevel", "thinking_level"):
+                tc["thinkingLevel"] = self.config.thinking_level or "MEDIUM"
+            if not _has(tc, "includeThoughts", "include_thoughts"):
+                tc["includeThoughts"] = (
+                    True
+                    if self.config.include_thoughts is None
+                    else self.config.include_thoughts
+                )
+            gen_config[tc_key or "thinkingConfig"] = tc
+        elif tc_key is None and self.config.thinking_level:
+            tc = {"thinkingLevel": self.config.thinking_level}
+            if self.config.include_thoughts is not None:
+                tc["includeThoughts"] = self.config.include_thoughts
+            gen_config["thinkingConfig"] = tc
+
+    @staticmethod
+    def _sanitize_generation_config(
+        cfg_dict: Dict[str, Any], gemini_4: bool, effective_model: Optional[str]
+    ) -> None:
+        """Apply the Gemini 4 parameter rules to a generationConfig dict."""
+        if not gemini_4:
+            return
+        for key in ("cachedContent", "cached_content"):
+            if cfg_dict.pop(key, None):
+                raise ValueError(
+                    f"Model {effective_model} does not support explicit "
+                    "cached_content. Gemini 4 models rely entirely on automatic "
+                    "implicit durable caching in Vertex AI."
+                )
+        for key in (
+            "temperature",
+            "topP",
+            "top_p",
+            "topK",
+            "top_k",
+            "frequencyPenalty",
+            "frequency_penalty",
+            "presencePenalty",
+            "presence_penalty",
+        ):
+            cfg_dict.pop(key, None)
+        for tc_key in ("thinkingConfig", "thinking_config"):
+            if tc_key not in cfg_dict or not isinstance(cfg_dict[tc_key], dict):
+                continue
+            tc = dict(cfg_dict[tc_key])
+            if (
+                tc.get("thinkingBudget") is not None
+                or tc.get("thinking_budget") is not None
+            ):
+                raise ValueError(
+                    "Gemini 4 does not support thinking_budget; "
+                    "use thinkingLevel instead."
+                )
+            for level_key in ("thinkingLevel", "thinking_level"):
+                level = tc.get(level_key)
+                if level is None:
+                    continue
+                # Same validation/normalization as the client builders: enum
+                # values resolve via .value, MINIMAL is rejected, and only
+                # LOW/MEDIUM/HIGH survive (uppercased, caller's key spelling).
+                if hasattr(level, "value"):
+                    level = level.value
+                level_str = str(level).upper()
+                if level_str == "MINIMAL":
+                    raise ValueError(
+                        "Gemini 4 does not support thinking_level='MINIMAL'; "
+                        "choose from LOW, MEDIUM, HIGH."
+                    )
+                if level_str not in ("LOW", "MEDIUM", "HIGH"):
+                    raise ValueError(
+                        f"Invalid thinking_level '{level_str}' for Gemini 4; "
+                        "choose from LOW, MEDIUM, HIGH."
+                    )
+                tc[level_key] = level_str
+            cfg_dict[tc_key] = tc
 
     def create_batch_job(
         self,
@@ -505,8 +573,9 @@ class GreyCloudBatch:
 
         # Create results destination
         if results_prefix is None:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            results_prefix = f"batch_results/results_{timestamp}.jsonl"
+            # Unique per job: two jobs created in the same second must not
+            # share (and overwrite / cross-read) one results prefix.
+            results_prefix = f"batch_results/results_{_unique_suffix()}"
 
         results_gcs_uri = f"gs://{bucket_name}/{results_prefix}"
 
@@ -567,36 +636,71 @@ class GreyCloudBatch:
         job_name = batch_job.name
         last_state = batch_job.state
 
-        # Try different locations for monitoring
-        monitor_locations = ["us-central1", "global", self.config.location]
+        # Poll the location the job lives in (parsed from its resource name)
+        # first, then the historical fallbacks; deduplicated, in order.
+        monitor_locations: List[str] = []
+        for location in (
+            _location_from_job_name(job_name),
+            self.config.batch_location,
+            "global",
+            "us-central1",
+            self.config.location,
+        ):
+            if location and location not in monitor_locations:
+                monitor_locations.append(location)
+
+        monitor_clients: Dict[str, genai.Client] = {}
+        consecutive_failures = 0
+        last_error: Optional[BaseException] = None
 
         while True:
             time.sleep(poll_interval)
 
-            # Try to get batch job from different locations
             batch_job_updated = None
             for location in monitor_locations:
                 try:
-                    monitor_client = create_client(
-                        project_id=self.config.project_id,
-                        location=location,
-                        sa_email=self.config.sa_email,
-                        use_api_key=self.config.use_api_key,
-                        api_key_file=self.config.api_key_file,
-                        endpoint=self.config.endpoint,
-                        api_version=self.config.api_version,
-                        auto_reauth=self.config.auto_reauth,
-                        request_timeout=self.config.request_timeout,
-                    )
+                    monitor_client = monitor_clients.get(location)
+                    if monitor_client is None:
+                        monitor_client = create_client(
+                            project_id=self.config.project_id,
+                            location=location,
+                            sa_email=self.config.sa_email,
+                            use_api_key=self.config.use_api_key,
+                            api_key_file=self.config.api_key_file,
+                            endpoint=self.config.endpoint,
+                            api_version=self.config.api_version,
+                            auto_reauth=self.config.auto_reauth,
+                            request_timeout=self.config.request_timeout,
+                        )
+                        monitor_clients[location] = monitor_client
                     batch_job_updated = monitor_client.batches.get(name=job_name)
+                    # Found it: poll only this location from now on.
+                    monitor_locations = [location]
                     break
-                except Exception:
+                except Exception as e:
+                    last_error = e
                     continue
 
             if batch_job_updated is None:
-                raise RuntimeError(
-                    f"Could not retrieve batch job from any location: {job_name}"
+                # One failed round is usually transient (network blip, 503):
+                # keep polling, and give up only after several in a row.
+                consecutive_failures += 1
+                if consecutive_failures >= self.MAX_CONSECUTIVE_POLL_FAILURES:
+                    raise RuntimeError(
+                        f"Could not retrieve batch job {job_name} after "
+                        f"{consecutive_failures} consecutive poll rounds "
+                        f"(locations tried: {', '.join(monitor_locations)}). "
+                        f"Last error: {last_error}"
+                    ) from last_error
+                logger.warning(
+                    "Polling batch job %s failed (%d/%d): %s",
+                    job_name,
+                    consecutive_failures,
+                    self.MAX_CONSECUTIVE_POLL_FAILURES,
+                    last_error,
                 )
+                continue
+            consecutive_failures = 0
 
             batch_job = batch_job_updated
             current_state = batch_job.state
@@ -657,15 +761,27 @@ class GreyCloudBatch:
         # Format: {prefix}/prediction-model-{timestamp}/predictions.jsonl
         bucket = self.storage_client.bucket(bucket_name)
 
-        # List blobs with the prefix
-        blobs = list(bucket.list_blobs(prefix=prefix))
+        # List blobs under the job's own output *directory*: the trailing
+        # slash keeps "results_X" from also matching "results_X2/...".
+        dir_prefix = prefix.rstrip("/") + "/"
+        blobs = list(bucket.list_blobs(prefix=dir_prefix))
 
-        # Find predictions.jsonl file
-        predictions_blob = None
-        for blob in blobs:
-            if blob.name.endswith("predictions.jsonl"):
-                predictions_blob = blob
-                break
+        # Vertex writes {dest}/prediction-model-{timestamp}/predictions.jsonl.
+        # If a destination was reused by several jobs, take the newest output
+        # directory (timestamps sort lexicographically) and say so.
+        candidates = sorted(
+            (b for b in blobs if b.name.endswith("predictions.jsonl")),
+            key=lambda b: b.name,
+        )
+        predictions_blob = candidates[-1] if candidates else None
+        if len(candidates) > 1:
+            logger.warning(
+                "Found %d predictions.jsonl files under %s; using the newest "
+                "(%s). Use a unique results_prefix per job.",
+                len(candidates),
+                gcs_uri,
+                candidates[-1].name,
+            )
 
         if predictions_blob is None:
             raise FileNotFoundError(

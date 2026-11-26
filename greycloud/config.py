@@ -25,6 +25,43 @@ def is_gemini_4(model: str) -> bool:
     return bool(_GEMINI_4_PATTERN.search(name))
 
 
+def content_text_chars(contents: Any) -> int:
+    """Total characters of text parts in ``contents``, for token estimates.
+
+    Tolerates every shape the SDK accepts: ``types.Content`` (including
+    ``parts=None``), REST-style dicts (``{"role": ..., "parts": [{"text":
+    ...}]}``), plain strings, and a single item instead of a list. Never
+    raises — it backs the token-count fallbacks.
+    """
+    if contents is None:
+        return 0
+    if isinstance(contents, (str, dict)) or not isinstance(contents, (list, tuple)):
+        contents = [contents]
+    total = 0
+    for content in contents:
+        if isinstance(content, str):
+            total += len(content)
+            continue
+        if isinstance(content, dict):
+            parts = content.get("parts")
+        else:
+            parts = getattr(content, "parts", None)
+            if parts is None and isinstance(getattr(content, "text", None), str):
+                # A bare Part passed in place of a Content.
+                parts = [content]
+        for part in parts or []:
+            text: Any
+            if isinstance(part, str):
+                text = part
+            elif isinstance(part, dict):
+                text = part.get("text")
+            else:
+                text = getattr(part, "text", None)
+            if isinstance(text, str):
+                total += len(text)
+    return total
+
+
 def _env_bool(name: str) -> bool:
     """Read an opt-in boolean environment variable.
 
@@ -44,9 +81,14 @@ class GreyCloudConfig:
             "PROJECT_ID", os.environ.get("GCP_PROJECT", "")
         )
     )
+    # Defaults to "global" (Vertex AI's global endpoint, which Google
+    # recommends for Gemini unless you need data residency). Set LOCATION / GCP_LOCATION, or pass location=, for
+    # regional data residency — and note that model availability is
+    # regional: a model not served in LOCATION returns 404 NOT_FOUND.
+    # (Before 0.6.0 the default was "us-east4", left over from one app.)
     location: str = field(
         default_factory=lambda: os.environ.get(
-            "LOCATION", os.environ.get("GCP_LOCATION", "us-east4")
+            "LOCATION", os.environ.get("GCP_LOCATION", "global")
         )
     )
 
@@ -72,6 +114,16 @@ class GreyCloudConfig:
     # New in 0.5.0 and inserted mid-sequence: keyword-only so a pre-0.5
     # all-positional construction keeps its 0.4.3 field mapping.
     request_timeout: int = field(default=1200, kw_only=True)
+    # google-genai (>= 2.34) defaults to *automatic continuation*: when a
+    # response ends with finish_reason CONTINUATION the SDK silently re-sends
+    # the request with the continuation token, so one GreyCloud call can
+    # become N HTTP requests (each with its own request_timeout, each billed,
+    # each outside the async rate limiter's accounting, and a retry restarts
+    # from the first hop). GreyCloud turns it off by default so one call is
+    # one request; a CONTINUATION response is returned as-is (and logged) and
+    # can be resumed with ``continuation_token=``. Set True to opt back in,
+    # or pass ``automatic_continuation=`` per call.
+    automatic_continuation: bool = field(default=False, kw_only=True)
 
     # Generation parameters
     temperature: float = 1.0
@@ -113,8 +165,12 @@ class GreyCloudConfig:
     extractive_content_spec: bool = False
 
     # Thinking config
-    # When None, no thinking config is sent. Set to "LOW", "MEDIUM", or "HIGH"
-    # for models that support thinking.
+    # "LOW", "MEDIUM" or "HIGH". When None:
+    #   * non-Gemini-4 models: no thinking config is sent (server default);
+    #   * Gemini 4 models: GreyCloud sends thinking_level=MEDIUM, which
+    #     overrides any per-model server default (some Gemini 4 SKUs default
+    #     to HIGH server-side). Set this, or pass thinking_level= per call,
+    #     to choose the level explicitly.
     thinking_level: Optional[str] = None  # None, "LOW", "MEDIUM", "HIGH"
     # None (default) sends no include_thoughts field on non-Gemini-4 models
     # (0.4.x behavior). Gemini 4 builders resolve None to True (the 0.5.0
@@ -188,6 +244,7 @@ class GreyCloudConfig:
             "extractive_content_spec",
             "use_api_key",
             "auto_reauth",
+            "automatic_continuation",
         ):
             value = getattr(self, bool_field)
             if not isinstance(value, bool):

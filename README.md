@@ -40,15 +40,24 @@ implicit-cache-only guardrails all apply automatically. Capabilities carbon
 offers that GreyCloud does **not** implement:
 
 - **Long decodes beyond one response segment.** Carbon can produce up to
-  ~1M output tokens via the Interactions API: `background: true` server-managed
-  execution (24-hour cap, poll-only — no streamed events) or foreground
-  `stream: true` with `continuation_token`/`previous_interaction_id` chaining
-  32K (non-streaming) / 64K (streaming) segments. GreyCloud generation is
-  request/response only: `max_output_tokens` (default 65,535) is the per-call
-  ceiling, and the async client's 20-minute default `request_timeout` reflects
-  that. Google's `google-genai >= 2.34` SDK (GreyCloud's own floor) already
-  exposes `client.interactions.*` with automatic hop continuation should you
-  need it directly.
+  ~1M output tokens via the Interactions API (`background: true`
+  server-managed execution with a 24-hour cap, or foreground runs chaining
+  segments with `continuation_token` / `previous_interaction_id`). GreyCloud
+  generation is one request per call: `max_output_tokens` (default 65,535)
+  is the per-call ceiling and `GreyCloudConfig.request_timeout` (default
+  20 minutes, applied by every client) bounds that one request.
+  - **Automatic continuation is off by default** (`automatic_continuation=False`,
+    new in 0.6.0). `google-genai >= 2.34` otherwise re-sends a request
+    whose response ends with `finish_reason=CONTINUATION` — streaming *and*
+    non-streaming — turning one call into several billed requests that each
+    get the full timeout and bypass the async rate limiter's accounting.
+    With it off, a `CONTINUATION` response is returned as-is and logged at
+    WARNING; resume by passing its `continuation_token=` on the next call,
+    or set `automatic_continuation=True` (config or per call) to opt back in.
+  - For Interactions, use the SDK directly through `client.client.interactions`
+    (sync) or `client.client.aio.interactions` (async — the sync surface
+    blocks the event loop). These bypass GreyCloud's retry, grounding and
+    rate limiting.
 
 ---
 
@@ -74,11 +83,20 @@ Using `google-genai` directly is flexible but verbose. GreyCloud focuses on **de
 
 - **Config normalization**
   - A single dataclass (`GreyCloudConfig`) encapsulates:
-    - Project, location, endpoint, model
+    - Project, location, endpoint, model. `location` defaults to `global`
+      (from 0.6.0; previously `us-east4`). Set `LOCATION`/`GCP_LOCATION` or
+      pass `location=` for regional data residency — and keep in mind that
+      **model availability is regional**: a model that isn't served in your
+      `LOCATION` returns `404 NOT_FOUND`, which GreyCloud surfaces
+      immediately rather than retrying.
     - Auth choices (API key vs OAuth + SA impersonation)
     - Generation parameters (temperature, top_p, max_output_tokens, seed)
     - Safety settings
-    - Thinking configuration (`thinking_level`; `include_thoughts` is
+    - Thinking configuration (`thinking_level`: unset sends no thinking
+      config on non-Gemini-4 models, but on **Gemini 4 an unset level is
+      sent as `MEDIUM`**, overriding any per-model server default — pass
+      `thinking_level="HIGH"` explicitly if that is what you want;
+      `include_thoughts` is
       tri-state — unset sends no field on non-Gemini-4 models)
     - Per-request HTTP settings (`request_timeout`, `int >= 1`; new 0.5.0
       fields are keyword-only so pre-0.5 positional construction still maps)
@@ -87,11 +105,17 @@ Using `google-genai` directly is flexible but verbose. GreyCloud focuses on **de
     - Batch/GCS bucket settings
 
 - **Resilient generation**
-  - `GreyCloudClient.generate_with_retry(...)`:
-    - Detects auth-related vs transient errors
-    - Performs exponential backoff with jitter
-    - Attempts re-authentication when appropriate (for OAuth-based flows)
-    - Re-creates the underlying `genai.Client` as needed
+  - `GreyCloudClient.generate_with_retry(...)` (and the async twin):
+    - Retries only transient failures: HTTP 408/429/5xx and connection
+      errors, with exponential backoff and jitter
+    - Fails fast on everything a retry cannot fix — other 4xx (400, 403,
+      404 for a model not served in your `LOCATION`, ...), request timeouts,
+      and `ValueError`/`TypeError`-style errors — instead of burning
+      `max_retries` backoffs (and grounding searches) first
+    - Treats only real credential failures as auth errors (HTTP 401,
+      google-auth `RefreshError`/`DefaultCredentialsError`): rebuilds the
+      underlying `genai.Client`, after an opt-in interactive login when
+      `auto_reauth=True`. `403 PERMISSION_DENIED` is not an auth error.
 
 - **Vertex AI Search grounding**
   - Vertex AI Search is turned on with:
@@ -480,7 +504,14 @@ response = client.generate_content(contents, on_grounding=show_sources)
 
 ### 5.9 Batch Processing with GCS
 
-Batch jobs use a GCS bucket for request input and result output. Set `batch_gcs_bucket` (and optionally `gcs_bucket` for general uploads). The batch API expects JSONL input following the Vertex AI REST `GenerateContentRequest` schema: one line per request, each line a JSON object with a `request` key containing `model`, `contents`, and optional `generationConfig`, `systemInstruction`, and `safetySettings` (all camelCase). Note: `InlinedRequest.metadata` is **not** forwarded to batch JSONL because Vertex rejects numeric string values in proto label fields — use prompt-embedded ID tags (e.g. `[SLICE_ID:...]`) for request matching. Results are written by Vertex to `predictions.jsonl` under the job's destination prefix; `download_batch_results` finds and downloads that file.
+Batch jobs use a GCS bucket for request input and result output. Set `batch_gcs_bucket` (and optionally `gcs_bucket` for general uploads). The batch API expects JSONL input following the Vertex AI REST `GenerateContentRequest` schema: one line per request, each line a JSON object with a `request` key containing `contents` (plus `model` when the request sets one) and optional `generationConfig`, `systemInstruction`, `safetySettings`, `tools`, `toolConfig` and `cachedContent` (all camelCase).
+
+- **Serialization (0.6.0):** contents and `GenerateContentConfig` are serialized through the SDK's own JSON form, so every part type (text, `file_data`, `inline_data` bytes, function calls/responses) and config field (`response_schema`, `response_json_schema`, safety settings, tools, ...) reaches the job. Client-only SDK options (`http_options`, `automatic_function_calling`, `automatic_continuation`) are dropped. A dict `config` is still treated as a raw `generationConfig`.
+- **Config defaults:** batch fills whatever a request leaves unset from the config — `max_output_tokens`, `thinking_level` and `include_thoughts` — with the same Gemini 4 defaults (`MEDIUM`, thoughts on) as online calls. Sampling parameters, system instruction and safety settings come from each request only.
+- **Model:** the job runs on the job-level `model` (`create_batch_job(model=...)`, default `config.model`), and Gemini 4 sanitization follows that model.
+- **Labels:** `InlinedRequest.metadata` and `config.labels` are **not** forwarded because Vertex rejects numeric string values in proto label fields — use prompt-embedded ID tags (e.g. `[SLICE_ID:...]`) for request matching.
+- **Results:** request files and default results prefixes are unique per job (timestamp + random suffix), so jobs created in the same second never collide. Vertex writes `predictions.jsonl` under the job's destination directory; `download_batch_results` downloads it (the newest one if a destination was reused). `monitor_batch_job` tolerates transient poll failures and gives up only after 5 consecutive failed rounds, chaining the last error.
+- **GCS credentials:** uploads and downloads use the same credentials as the genai client (including `sa_email` impersonation and the gcloud fallback).
 
 ```python
 from greycloud import GreyCloudConfig, GreyCloudBatch
@@ -548,6 +579,50 @@ Note: `create_client` never spawns an interactive `gcloud auth application-defau
 ---
 
 ## Release Notes
+
+### 0.6.0
+
+Hardening release from a full code review. **Behavior changes** (review
+before upgrading):
+
+- **Default `location` is now `global`** (was `us-east4`, a leftover from one
+  application). Set `LOCATION`/`GCP_LOCATION` or `location=` to pin a region.
+- **Automatic continuation is off by default** (`automatic_continuation=False`):
+  one GreyCloud call is one HTTP request. A response ending in
+  `finish_reason=CONTINUATION` is returned as-is and logged; opt back in with
+  `automatic_continuation=True`.
+- **Retries are selective**: only HTTP 408/429/5xx and connection errors are
+  retried. Other 4xx, request timeouts and deterministic Python errors raise
+  on the first attempt (previously ~65 s and 6 requests later).
+- **Auth errors are classified structurally** (401, google-auth
+  `RefreshError`/`DefaultCredentialsError`, then narrow phrases). `403
+  PERMISSION_DENIED`, `Deadline expired` and ids containing `403` no longer
+  trigger client rebuilds or interactive logins.
+- **Batch honors config-level** `max_output_tokens`, `thinking_level` and
+  `include_thoughts` (with Gemini 4 defaults) for requests that don't set
+  them, and sanitizes for the job-level model.
+
+Fixes:
+
+- The gcloud-token fallback (no ADC, logged-in `gcloud`) crashed every
+  request with `AttributeError: _quota_project_id`; its credentials now
+  initialize properly and refresh themselves via `gcloud` before expiry, so
+  long-lived `.client` handles keep working.
+- Batch JSONL no longer crashes on `file_data`, `response_schema` or safety
+  settings, and no longer drops `inline_data`, function parts, `tools`,
+  `tool_config` or `response_json_schema`; no more `"model": null` lines.
+- Batch GCS access uses the resolved (impersonated) credentials instead of
+  silently falling back to ADC.
+- Batch jobs created in the same second no longer share request files or
+  results prefixes; `monitor_batch_job` survives transient poll failures.
+- The async client's `max_concurrency` now bounds streaming calls (the slot
+  is held for the whole stream).
+- The sync client picks up a successful interactive re-login instead of
+  asking for another one on every retry.
+- `count_tokens`' character fallback no longer crashes on `parts=None` or
+  dict contents (sync) and counts dict text (async).
+- Async inject-mode grounding resolves and refreshes credentials off the event
+  loop and reuses them across searches instead of minting a token per search.
 
 ### 0.5.0
 

@@ -10,13 +10,13 @@ from typing import Callable, List, Optional, Generator, Dict, Any, Union
 from google import genai
 from google.genai import types
 
-from .config import GreyCloudConfig, is_gemini_4
+from .config import GreyCloudConfig, is_gemini_4, content_text_chars
 from .auth import (
     create_client,
     _auto_reauth_allowed,
-    is_auth_error_message,
     is_reauth_trigger,
 )
+from .errors import is_auth_error, is_retryable_error
 from .grounding import (
     GroundingSource,
     build_grounding_context,
@@ -74,6 +74,33 @@ def _invoke_thought_callback(on_thought: Callable[[str], Any], text: str) -> boo
     except Exception as e:  # noqa: BLE001 - callback must never break generation
         logger.warning("on_thought callback failed: %s", e)
         return False
+
+
+def _warn_if_continuation(response: Any) -> None:
+    """Log when a response stopped with finish_reason CONTINUATION.
+
+    GreyCloud disables the SDK's automatic continuation by default (see
+    ``GreyCloudConfig.automatic_continuation``), so such a response is
+    partial. Resume it by passing the candidate's ``continuation_token`` as
+    ``continuation_token=`` on the next call, or opt into automatic
+    continuation.
+    """
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if not isinstance(candidates, (list, tuple)):
+            return
+        for candidate in candidates:
+            reason = getattr(candidate, "finish_reason", None)
+            name = getattr(reason, "name", None) or getattr(reason, "value", reason)
+            if isinstance(name, str) and name.upper() == "CONTINUATION":
+                logger.warning(
+                    "Response stopped with finish_reason=CONTINUATION (partial "
+                    "output). Automatic continuation is off; resume with "
+                    "continuation_token= or set automatic_continuation=True."
+                )
+                return
+    except Exception:  # noqa: BLE001 - diagnostics must never break a call
+        return
 
 
 class GreyCloudClient:
@@ -251,7 +278,14 @@ class GreyCloudClient:
 
     @property
     def client(self) -> genai.Client:
-        """Get the authenticated client, re-authenticating if needed"""
+        """The underlying genai.Client, created on first access.
+
+        Its credentials refresh themselves before expiry (ADC, service-account
+        impersonation and the gcloud-token fallback all carry a real expiry),
+        so a long-lived handle — e.g. polling ``client.interactions`` — keeps
+        working. Generation through this object bypasses GreyCloud's retry
+        and grounding logic.
+        """
         if self._client is None:
             self._authenticate()
         return self._client
@@ -657,6 +691,7 @@ class GreyCloudClient:
                 ]
             if final_http_options is not None:
                 config_dict["http_options"] = final_http_options
+            config_dict["automatic_continuation"] = self.config.automatic_continuation
             config_dict.update(kwargs)
             return types.GenerateContentConfig(**config_dict)
 
@@ -742,6 +777,7 @@ class GreyCloudClient:
             config_dict["http_options"] = final_http_options
 
         # Add any additional kwargs
+        config_dict["automatic_continuation"] = self.config.automatic_continuation
         config_dict.update(kwargs)
 
         return types.GenerateContentConfig(**config_dict)
@@ -845,9 +881,12 @@ class GreyCloudClient:
             on_grounding=on_grounding,
         )
 
-        return self.client.models.generate_content(
+        response = self.client.models.generate_content(
             model=model_name, contents=contents, config=config
         )
+        if not config.automatic_continuation:
+            _warn_if_continuation(response)
+        return response
 
     def generate_content_stream(
         self,
@@ -949,6 +988,8 @@ class GreyCloudClient:
             contents=contents,
             config=config,
         ):
+            if not config.automatic_continuation:
+                _warn_if_continuation(chunk)
             if return_chunks:
                 # Raw mode still delivers thought text on_thought, so
                 # return_chunks does not starve thought callbacks.
@@ -1027,92 +1068,85 @@ class GreyCloudClient:
 
             return response.total_tokens
         except Exception:
-            # Fallback: estimate tokens (rough approximation: ~4 characters per token)
-            total_chars = 0
-            for content in contents:
-                for part in content.parts:
-                    if hasattr(part, "text") and part.text:
-                        total_chars += len(part.text)
-
+            # Fallback: estimate tokens (~4 characters per token). Must never
+            # raise: Content with parts=None and REST-style dict contents are
+            # both valid inputs.
+            total_chars = content_text_chars(contents)
             if system_instruction:
                 total_chars += len(system_instruction)
-
-            # Rough estimate: 1 token ≈ 4 characters
-            estimated_tokens = total_chars // 4
-            return estimated_tokens
+            return total_chars // 4
 
     def _is_authentication_error(self, error: Exception) -> bool:
+        """True when fresh credentials could plausibly fix ``error``.
+
+        Delegates to :func:`greycloud.errors.is_auth_error`: structured
+        signals first (google-auth ``RefreshError``/``DefaultCredentialsError``,
+        HTTP 401), narrow message phrases only for errors without a status.
+        ``403 PERMISSION_DENIED`` is not an auth error — no re-login fixes it.
         """
-        Check if an error is related to authentication/authorization
+        return is_auth_error(error)
 
-        This method checks for:
-        - HTTP status codes 401 (Unauthorized) and 403 (Forbidden)
-        - Google Auth exceptions (RefreshError, etc.)
-        - Google API Core exceptions (Unauthenticated, PermissionDenied)
-        - Error messages containing authentication-related keywords
+    def _recover_from_auth_error(self) -> bool:
+        """Rebuild credentials after an auth failure (retry-time path).
+
+        With ``auto_reauth`` opted in (never under pytest) an interactive
+        ``gcloud auth application-default login`` runs first. The client is
+        then *always* rebuilt, so a successful login is actually picked up —
+        before 0.6.0 the sync client kept the stale client after a successful
+        login and asked the user to log in again on every attempt.
+
+        Returns True when a fresh client is installed.
         """
-        # Check for specific Google Auth exceptions
-        # Try both direct import and string-based checking for robustness
+        if self.config.use_api_key:
+            return False
+        if _auto_reauth_allowed(self.config.auto_reauth):
+            # Outcome deliberately ignored: the rebuild below decides.
+            self._force_reauth()
         try:
-            from google.auth.exceptions import RefreshError, DefaultCredentialsError
+            # auto_reauth=False keeps a nested interactive login out of the
+            # retry loop; get_credentials re-runs the ADC/refresh chain.
+            self._recreate_client(auto_reauth=False)
+            return True
+        except Exception:
+            return False
 
-            if isinstance(error, (RefreshError, DefaultCredentialsError)):
-                return True
-        except ImportError:
-            # If import fails, check by type name
-            error_type_name = type(error).__name__
-            if error_type_name in ("RefreshError", "DefaultCredentialsError"):
-                # Check if it's from google.auth.exceptions by checking the module
-                error_module = type(error).__module__
-                if "google.auth" in error_module or "google.oauth2" in error_module:
-                    return True
+    def _handle_attempt_error(
+        self, e: Exception, attempt: int, max_retries: int
+    ) -> bool:
+        """Decide what a retry loop does after attempt ``attempt`` failed.
 
-        # Check for Google API Core exceptions
-        try:
-            from google.api_core.exceptions import Unauthenticated, PermissionDenied
-
-            if isinstance(error, (Unauthenticated, PermissionDenied)):
-                return True
-        except ImportError:
-            pass
-
-        # Check the exception chain (in case it's wrapped)
-        current_error = error
-        error_chain = [current_error]
-        while hasattr(current_error, "__cause__") and current_error.__cause__:
-            current_error = current_error.__cause__
-            error_chain.append(current_error)
-        while hasattr(current_error, "__context__") and current_error.__context__:
-            current_error = current_error.__context__
-            error_chain.append(current_error)
-
-        # Check all errors in the chain
-        for err in error_chain:
-            # Check exception type name (works even if import fails)
-            error_type_name = type(err).__name__
-            if (
-                "RefreshError" in error_type_name
-                or "DefaultCredentialsError" in error_type_name
-            ):
-                return True
-            if (
-                "Unauthenticated" in error_type_name
-                or "PermissionDenied" in error_type_name
-            ):
-                return True
-
-        # Check error message and string representation for all errors in chain
-        for err in error_chain:
-            error_str = str(err).lower()
-            error_repr = repr(err).lower()
-            error_type = type(err).__name__.lower()
-            combined_error = f"{error_str} {error_repr} {error_type}"
-
-            # Shared marker list (auth.AUTH_ERROR_MARKERS) — single source of
-            # truth shared with the async client and get_credentials.
-            if is_auth_error_message(combined_error):
-                return True
-
+        Raises when the error is final (not retryable, or retries are
+        exhausted). Returns True when the caller should retry immediately
+        after a short pause (credentials were rebuilt), False when it should
+        back off exponentially first.
+        """
+        if self._is_authentication_error(e):
+            if self.config.use_api_key:
+                if attempt >= max_retries:
+                    raise RuntimeError(
+                        f"Authentication error detected with use_api_key=True "
+                        "(API-key auth has no re-authentication). "
+                        f"Original error: {str(e)}"
+                    ) from e
+                return False
+            recovered = self._recover_from_auth_error()
+            if attempt >= max_retries:
+                if recovered:
+                    raise e
+                raise RuntimeError(
+                    f"Authentication error detected and automatic re-authentication failed after {max_retries + 1} attempts. "
+                    "Interactive re-login is disabled (auto_reauth=False, AUTO_REAUTH unset, or running under pytest). "
+                    "Please run 'gcloud auth application-default login' manually to refresh your credentials. "
+                    f"Original error: {str(e)}"
+                ) from e
+            return recovered
+        if not is_retryable_error(e):
+            # 400/403/404, timeouts and deterministic Python errors: the same
+            # request cannot succeed, so surface it now instead of after
+            # max_retries backoffs (and re-run grounding searches).
+            raise e
+        if attempt >= max_retries:
+            raise e
         return False
 
     def exponential_backoff_with_jitter(
@@ -1193,67 +1227,10 @@ class GreyCloudClient:
                     **generate_kwargs,
                 )
             except Exception as e:
-                # Check if this is an authentication error and re-authenticate if needed
-                is_auth_error = self._is_authentication_error(e)
-
-                if is_auth_error:
-                    if not self.config.use_api_key:
-                        reauth_success = False
-                        try:
-                            if _auto_reauth_allowed(self.config.auto_reauth):
-                                # Opt-in interactive recovery (browser login);
-                                # never under pytest (see _auto_reauth_allowed).
-                                reauth_success = self._force_reauth()
-                            if not reauth_success:
-                                # Non-interactive self-heal: re-mint credentials
-                                # by recreating the client (get_credentials
-                                # re-runs the ADC/refresh chain). Runs even with
-                                # auto_reauth off; auto_reauth=False keeps a
-                                # nested interactive login out of the retry loop.
-                                try:
-                                    self._recreate_client(auto_reauth=False)
-                                    reauth_success = True  # Client creation succeeded
-                                except Exception:
-                                    pass  # Will be handled below
-
-                            if reauth_success and attempt < max_retries:
-                                # Small delay before retry to ensure credentials are refreshed
-                                time.sleep(1)
-                                continue
-                            elif not reauth_success and attempt >= max_retries:
-                                # Re-auth failed and we're out of retries
-                                raise RuntimeError(
-                                    f"Authentication error detected and automatic re-authentication failed after {max_retries + 1} attempts. "
-                                    "Interactive re-login is disabled (auto_reauth=False, AUTO_REAUTH unset, or running under pytest). "
-                                    "Please run 'gcloud auth application-default login' manually to refresh your credentials. "
-                                    f"Original error: {str(e)}"
-                                ) from e
-                            elif not reauth_success:
-                                # Re-auth failed but we have retries left - continue to backoff
-                                # Credentials might be refreshed externally between retries
-                                pass
-                        except Exception as auth_error:
-                            if attempt >= max_retries:
-                                raise RuntimeError(
-                                    f"Re-authentication failed after {max_retries + 1} attempts: {str(auth_error)}. "
-                                    "Please run 'gcloud auth application-default login' manually. "
-                                    f"Original error: {str(e)}"
-                                ) from e
-                            # If re-auth failed but we have retries left, continue to exponential backoff
-                            # This allows the retry mechanism to potentially work if credentials refresh in the background
-                    else:
-                        # Auth error detected while using API-key auth, which has no re-authentication
-                        if attempt >= max_retries:
-                            raise RuntimeError(
-                                f"Authentication error detected with use_api_key=True "
-                                "(API-key auth has no re-authentication). "
-                                f"Original error: {str(e)}"
-                            ) from e
-
-                if attempt >= max_retries:
-                    raise
-
-                # Exponential backoff
+                if self._handle_attempt_error(e, attempt, max_retries):
+                    # Credentials were rebuilt: short pause, then retry.
+                    time.sleep(1)
+                    continue
                 delay = self.exponential_backoff_with_jitter(attempt)
                 time.sleep(delay)
 
@@ -1310,58 +1287,9 @@ class GreyCloudClient:
             except Exception as e:
                 if has_yielded or thought_emitted:
                     raise
-                is_auth_error = self._is_authentication_error(e)
-
-                if is_auth_error:
-                    if not self.config.use_api_key:
-                        reauth_success = False
-                        try:
-                            if _auto_reauth_allowed(self.config.auto_reauth):
-                                # Opt-in interactive recovery (browser login);
-                                # never under pytest (see _auto_reauth_allowed).
-                                reauth_success = self._force_reauth()
-                            if not reauth_success:
-                                # Non-interactive self-heal: re-mint credentials
-                                # by recreating the client (get_credentials
-                                # re-runs the ADC/refresh chain). Runs even with
-                                # auto_reauth off; auto_reauth=False keeps a
-                                # nested interactive login out of the retry loop.
-                                try:
-                                    self._recreate_client(auto_reauth=False)
-                                    reauth_success = True
-                                except Exception:
-                                    pass
-
-                            if reauth_success and attempt < max_retries:
-                                time.sleep(1)
-                                continue
-                            elif not reauth_success and attempt >= max_retries:
-                                raise RuntimeError(
-                                    f"Authentication error detected and automatic re-authentication failed after {max_retries + 1} attempts. "
-                                    "Interactive re-login is disabled (auto_reauth=False, AUTO_REAUTH unset, or running under pytest). "
-                                    "Please run 'gcloud auth application-default login' manually to refresh your credentials. "
-                                    f"Original error: {str(e)}"
-                                ) from e
-                            elif not reauth_success:
-                                pass
-                        except Exception as auth_error:
-                            if attempt >= max_retries:
-                                raise RuntimeError(
-                                    f"Re-authentication failed after {max_retries + 1} attempts: {str(auth_error)}. "
-                                    "Please run 'gcloud auth application-default login' manually. "
-                                    f"Original error: {str(e)}"
-                                ) from e
-                    else:
-                        if attempt >= max_retries:
-                            raise RuntimeError(
-                                f"Authentication error detected with use_api_key=True "
-                                "(API-key auth has no re-authentication). "
-                                f"Original error: {str(e)}"
-                            ) from e
-
-                if attempt >= max_retries:
-                    raise
-
+                if self._handle_attempt_error(e, attempt, max_retries):
+                    time.sleep(1)
+                    continue
                 delay = self.exponential_backoff_with_jitter(attempt)
                 time.sleep(delay)
 

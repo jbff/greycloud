@@ -122,3 +122,13 @@ def mock_generate_response():
     response.candidates[0].content.parts = [MagicMock()]
     response.candidates[0].content.parts[0].text = "This is a test response"
     return response
+
+
+@pytest.fixture(autouse=True)
+def _clear_grounding_credentials_cache():
+    """Grounding caches credentials per config; isolate tests from each other."""
+    from greycloud.grounding import _clear_credentials_cache
+
+    _clear_credentials_cache()
+    yield
+    _clear_credentials_cache()
