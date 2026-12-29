@@ -4,12 +4,20 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from google.auth.credentials import AnonymousCredentials
 from google.genai import types
 
 from greycloud.batch import GreyCloudBatch, _location_from_job_name
 from greycloud.config import GreyCloudConfig
 
 pytestmark = pytest.mark.batch
+
+
+@pytest.fixture(autouse=True)
+def _resolved_credentials():
+    """Storage credentials for tests that stub out create_client."""
+    with patch("greycloud.auth.get_credentials", return_value=AnonymousCredentials()):
+        yield
 
 
 def _cfg(**kw):
@@ -211,27 +219,27 @@ class TestBatchNamingAndDownload:
 
 class TestBatchStorageCredentials:
     def test_storage_uses_genai_client_credentials(self):
+        """Resolved once through greycloud.auth.get_credentials, which is also
+        the function applications replace to supply their own identity."""
         batch = GreyCloudBatch(_cfg(sa_email="sa@p.iam.gserviceaccount.com"))
-        genai_client = MagicMock()
-        sentinel_creds = object()
-        genai_client._api_client._credentials = sentinel_creds
+        creds = AnonymousCredentials()
         with (
             patch("greycloud.batch.GCS_AVAILABLE", True),
-            patch("greycloud.batch.create_client", return_value=genai_client),
+            patch("greycloud.auth.get_credentials", return_value=creds) as resolve,
             patch("greycloud.batch.storage") as storage,
         ):
             batch.storage_client
-        assert storage.Client.call_args.kwargs["credentials"] is sentinel_creds
+        assert storage.Client.call_args.kwargs["credentials"] is creds
+        assert resolve.call_count == 1
 
     def test_storage_falls_back_to_get_credentials(self):
         batch = GreyCloudBatch(_cfg())
         genai_client = MagicMock()
-        genai_client._api_client._credentials = None
         resolved = object()
         with (
             patch("greycloud.batch.GCS_AVAILABLE", True),
             patch("greycloud.batch.create_client", return_value=genai_client),
-            patch("greycloud.batch.get_credentials", return_value=resolved),
+            patch("greycloud.auth.get_credentials", return_value=resolved),
             patch("greycloud.batch.storage") as storage,
         ):
             batch.storage_client

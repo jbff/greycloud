@@ -81,6 +81,11 @@ pytest --durations=10
 - `test_batch.py` - Tests for `GreyCloudBatch` class
 - `test_cache.py` - Tests for `GreyCloudCache` (context caching utilities)
 - `test_rate_limiter.py` - Tests for `VertexRateLimiter` (RPM/TPM/concurrency limits, reconciliation)
+- `test_sdk3_wire.py` - The real google-genai SDK against a fake transport (`wire.py`): final request URLs, retries, timeouts, `extra_body`, streaming modes
+- `test_stream_close.py` - Prompt release of the SDK stream, HTTP response and rate limiter slot
+- `test_credentials_provider.py` - Caller-supplied credentials: every client, no fallback, renewal, secrecy
+- `test_cache_writes.py` - `disable_cache_writes` with today's SDK and a future one
+- `test_docs.py` - Runs every README Python block and every example against the fake transport
 - `test_grounding.py` - Tests for the Discovery Engine grounding module (endpoint selection, search request shape, snippet extraction, `build_grounding_context`, degrade-to-`[]` contract, credential refresh, 429 retry)
 - `test_gemini4_contract.py` - Cross-module Gemini 4 contract tests (model-name handling, thinking-level/budget/cached-content rules, batch sanitization) — marked `unit`
 - `test_init.py` - Tests for package initialization plus packaging/CI guards (version sync, `py.typed` wheel content, lock-gate example, marker coverage)
@@ -99,7 +104,7 @@ When all tests pass, you can be confident that:
 - **Authentication (`greycloud.auth`)**
   - Correctly chooses between API key and OAuth-based authentication
   - Uses service account impersonation when `sa_email` is provided
-  - Falls back to `gcloud auth application-default login` when appropriate (mocked)
+  - Falls back to `gcloud auth print-access-token` when Application Default Credentials are missing, and to the interactive login only when opted in (mocked)
   - Surfaces clear, actionable errors when authentication fails
 
 - **Client (`GreyCloudClient`)**
@@ -111,7 +116,7 @@ When all tests pass, you can be confident that:
 
 - **Batch (`GreyCloudBatch`)**
   - Uploads files/content to GCS using a mocked storage client
-  - Builds and uploads JSONL batch request files in the format expected by scripts and Vertex: one line per request, each line a JSON object with a `request` key containing `model`, `contents`, and optional `config`/`metadata`
+  - Builds and uploads JSONL batch request files in the format expected by scripts and Vertex: one line per request, each line a JSON object with a `request` key containing `contents` and optional `model`, `generationConfig`, `systemInstruction`, `safetySettings`, ... (camelCase)
   - Creates batch jobs using the correct model and GCS locations (mocked)
   - Monitors jobs and downloads results; result download looks for `predictions.jsonl` under the job destination prefix
   - Applies the same Gemini 4 rules as the generate path (sampling-param stripping, thinking-level/budget rejection), in both the dict- and object-config branches of `upload_batch_requests_to_gcs`, with a `config.model` fallback when no job-level model is given
@@ -124,7 +129,7 @@ When all tests pass, you can be confident that:
   - Reconciles usage against the clamped charge (`actual - min(estimate, tpm)`)
 
 - **Package Initialization**
-  - Exposes the expected symbols (`GreyCloudConfig`, `GreyCloudClient`, `GreyCloudBatch`)
+  - Exposes the expected symbols (`GreyCloudConfig`, `GreyCloudClient`, `GreyCloudAsyncClient`, `GreyCloudBatch`, `GreyCloudCache`, `VertexRateLimiter`)
   - Keeps the version string in sync with `pyproject.toml`
   - Guards packaging and CI hygiene (PEP 561 `py.typed` in the wheel, `uv lock --check`/`uv sync --frozen` in the CI example, marker coverage)
 
@@ -133,7 +138,7 @@ When all tests pass, you can be confident that:
 Even with 100% pass rate, note the following limitations:
 
 - **No real network calls**
-  - All Google Cloud and Vertex AI interactions are mocked.
+  - All Google Cloud and Vertex AI interactions are mocked or go to a fake transport.
   - Tests do **not** verify your credentials, IAM permissions, or actual model responses.
 
 - **No real GCS or Batch jobs**
@@ -209,7 +214,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         # Fails when pyproject.toml and uv.lock disagree — the dependency
-        # floor (e.g. google-genai >= 2.34) is part of the Gemini 4 contract.
+        # floor (e.g. google-genai >= 3.9) is part of the Gemini 4 contract.
       - run: uv lock --check
   test:
     needs: lock-check
@@ -223,7 +228,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       # --frozen installs exactly the resolved lock; CI never re-resolves
-      - run: uv sync --frozen --dev
+      - run: uv sync --frozen --extra dev
       - run: uv run pytest --cov=greycloud --cov-report=xml
       - uses: codecov/codecov-action@v4
 ```
@@ -249,5 +254,5 @@ If mocks aren't working as expected, check:
 
 Common issues:
 - **Authentication errors**: Tests mock authentication, but real credentials might interfere
-- **Network timeouts**: All network calls should be mocked
+- **Network timeouts**: All network calls should be mocked. `conftest.py` blocks every non-loopback connection and every `gcloud` run (`BlockedInTests`)
 - **File system**: Use `tmp_path` fixture for file operations

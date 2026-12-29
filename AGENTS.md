@@ -128,12 +128,19 @@ Quality and reliability are maintained through a strict test-driven development 
 ---
 
 ## Architecture
-The logic is contained within five main modules in `greycloud/`:
+The logic is contained within these modules in `greycloud/`:
 
 - **`config.py`** - `GreyCloudConfig` dataclass: Centralizes all configuration (auth, generation params, batch settings). Reads from environment variables with sensible defaults.
 - **`auth.py`** - `create_client()` factory: Creates authenticated `genai.Client` instances. Supports API key auth or OAuth. Fallback chain: default credentials → SA impersonation → gcloud CLI → (opt-in) interactive login (`auto_reauth=True` / `AUTO_REAUTH=1`; browser login is additionally hard-blocked under pytest).
 - **`client.py`** - `GreyCloudClient`: Main interface for content generation. Implements `generate_with_retry()` (exponential backoff with re-auth) and `count_tokens()` (with character-based fallback).
+- **`async_client.py`** - `GreyCloudAsyncClient`: async twin of `client.py`, rate-limited through `rate_limiter.py` (`VertexRateLimiter`).
+- **`_streams.py`** - Closes an SDK stream and its HTTP response before returning.
+- **`errors.py`** - Decides what is an auth error and what is retried, shared by both clients. Timeouts are never retried.
+- **`grounding.py`** - Vertex AI Search retrieval injected into the prompt.
 - **`cache.py`** - `GreyCloudCache`: Context caching utilities. Provides methods for creating/managing caches from text or files. Note: Provides 75-90% discount on cached input tokens.
+- **`generation_config.py`** - `GenerateConfigMixin`: request-config building shared by the sync and async clients. Add new per-request options here, once.
+- **`credentials.py`** - Caller-supplied credentials (`credentials_provider`); never falls back to another identity.
+- **`cache_control.py`** - `disable_cache_writes`: per-request cache-write opt-out, sent only when the installed SDK and the model support it.
 - **`batch.py`** - `GreyCloudBatch`: Batch job utilities handling GCS upload/download and JSONL job monitoring.
 
 ---

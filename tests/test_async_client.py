@@ -2465,7 +2465,9 @@ class TestReauthBehavior:
         )
         with patch(
             "greycloud.async_client.create_client",
-            side_effect=[mock_async_genai_client, RuntimeError("no creds")],
+            # Fails on every rebuild. An exhausted list would raise
+            # StopIteration, which hangs asyncio.to_thread before Python 3.12.
+            side_effect=[mock_async_genai_client] + [RuntimeError("no creds")] * 5,
         ):
             client = GreyCloudAsyncClient(async_sample_config)
             contents = [

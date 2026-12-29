@@ -19,7 +19,8 @@ from google import genai
 from google.genai import types
 
 from .config import GreyCloudConfig, is_gemini_4
-from .auth import create_client
+from ._streams import close_stream
+from .auth import client_kwargs, create_client
 
 # Minimum token requirements by model family
 MIN_TOKENS_BY_MODEL = {
@@ -87,17 +88,7 @@ class GreyCloudCache:
     def client(self) -> genai.Client:
         """Get the authenticated client"""
         if self._client is None:
-            self._client = create_client(
-                project_id=self.config.project_id,
-                location=self.config.location,
-                sa_email=self.config.sa_email,
-                use_api_key=self.config.use_api_key,
-                api_key_file=self.config.api_key_file,
-                endpoint=self.config.endpoint,
-                api_version=self.config.api_version,
-                auto_reauth=self.config.auto_reauth,
-                request_timeout=self.config.request_timeout,
-            )
+            self._client = create_client(**client_kwargs(self.config))
         return self._client
 
     def _contents_to_types(
@@ -540,19 +531,23 @@ class GreyCloudCache:
 
         generate_config = types.GenerateContentConfig(**config_dict)
 
-        for chunk in self.client.models.generate_content_stream(
+        stream = self.client.models.generate_content_stream(
             model=model_name,
             contents=contents,
             config=generate_config,
-        ):
-            if (
-                chunk.candidates
-                and chunk.candidates[0].content
-                and chunk.candidates[0].content.parts
-            ):
-                chunk_text = chunk.text
-                if chunk_text:
-                    yield chunk_text
+        )
+        try:
+            for chunk in stream:
+                if (
+                    chunk.candidates
+                    and chunk.candidates[0].content
+                    and chunk.candidates[0].content.parts
+                ):
+                    chunk_text = chunk.text
+                    if chunk_text:
+                        yield chunk_text
+        finally:
+            close_stream(stream)
 
     def get_cache_info(self, cache: types.CachedContent) -> Dict[str, Any]:
         """

@@ -14,7 +14,7 @@ import subprocess
 from unittest.mock import MagicMock, patch
 
 import google.auth
-import httpx
+import httpx2 as httpx
 import pytest
 from google.genai import errors as genai_errors
 from google.genai import models as genai_models
@@ -145,11 +145,11 @@ class TestGcloudFallbackCredentials:
 
 
 class TestErrorClassification:
-    @pytest.mark.parametrize("code", [408, 429, 500, 502, 503, 504])
+    @pytest.mark.parametrize("code", [408, 429, 500, 502, 503, 529])
     def test_retryable_statuses(self, code):
         assert is_retryable_error(_api_error(code)) is True
 
-    @pytest.mark.parametrize("code", [400, 403, 404, 409, 422])
+    @pytest.mark.parametrize("code", [400, 403, 404, 409, 422, 504])
     def test_non_retryable_statuses(self, code):
         assert is_retryable_error(_api_error(code)) is False
 

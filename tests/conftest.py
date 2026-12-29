@@ -1,6 +1,10 @@
 """Pytest configuration and fixtures"""
 
 import os
+import socket
+import subprocess
+import tempfile
+
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +18,73 @@ os.environ.setdefault("GCP_LOCATION", "us-east4")
 # may have exported (auth.py additionally hard-blocks browser login under
 # pytest via the PYTEST_CURRENT_TEST guard).
 os.environ.pop("AUTO_REAUTH", None)
+
+# Never let the developer's own identity or SDK settings into a test: no key
+# files, no gcloud configuration, no metadata server, no transport overrides.
+for _name in (
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_GENAI_HTTP_CLIENT",
+    "GOOGLE_GENAI_API_VERSION",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_API_USE_CLIENT_CERTIFICATE",
+    "GOOGLE_API_USE_MTLS_ENDPOINT",
+    "SA_EMAIL",
+    "USE_API_KEY",
+):
+    os.environ.pop(_name, None)
+os.environ["CLOUDSDK_CONFIG"] = tempfile.mkdtemp(prefix="greycloud-tests-")
+os.environ["NO_GCE_CHECK"] = "true"
+
+
+class BlockedInTests(BaseException):
+    """Outside network access or a gcloud run was attempted during a test.
+
+    A BaseException so that no `except Exception` fallback can swallow it.
+    """
+
+
+_LOOPBACK = ("127.0.0.1", "::1", "localhost", b"localhost", None, "")
+
+
+@pytest.fixture(autouse=True)
+def _no_outside_access(monkeypatch):
+    """Real calls cost money: allow loopback only, and never run gcloud."""
+    real = {
+        name: getattr(socket.socket, name)
+        for name in ("connect", "connect_ex", "sendto")
+    }
+    real_getaddrinfo = socket.getaddrinfo
+    real_popen_init = subprocess.Popen.__init__
+
+    def guard(name):
+        def guarded(self, *args):
+            address = args[-1]
+            if self.family in (socket.AF_INET, socket.AF_INET6) and (
+                address[0] not in _LOOPBACK
+            ):
+                raise BlockedInTests(f"network access to {address!r}")
+            return real[name](self, *args)
+
+        return guarded
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host not in _LOOPBACK:
+            raise BlockedInTests(f"DNS lookup of {host!r}")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def popen_init(self, args, *rest, **kwargs):
+        program = args if isinstance(args, str) else str(args[0])
+        if "gcloud" in program:
+            raise BlockedInTests(f"running {program!r}")
+        return real_popen_init(self, args, *rest, **kwargs)
+
+    for name in real:
+        monkeypatch.setattr(socket.socket, name, guard(name))
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(subprocess.Popen, "__init__", popen_init)
 
 
 @pytest.fixture

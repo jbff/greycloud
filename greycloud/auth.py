@@ -2,9 +2,11 @@
 Authentication utilities for GreyCloud
 """
 
+import logging
 import os
 import subprocess
-from typing import Optional
+import weakref
+from typing import Any, Dict, Optional
 
 try:
     import google.auth
@@ -18,6 +20,10 @@ except ImportError:
 
 from google import genai
 from google.genai import types
+
+from .credentials import CredentialsProvider, ProvidedCredentials
+
+logger = logging.getLogger(__name__)
 
 _GLOBAL_ENDPOINT = "https://aiplatform.googleapis.com"
 
@@ -205,13 +211,24 @@ def get_credentials(
                     error_str = str(imp_error).lower()
                     if "not found" in error_str or "gaia id not found" in error_str:
                         # Service account doesn't exist, use regular credentials
+                        logger.warning(
+                            "Service account impersonation failed (not found); "
+                            "using the source identity instead. Set "
+                            "credentials_provider to rule out fallbacks."
+                        )
                         credentials = source_creds
                     else:
                         raise
             else:
                 # No SA email provided, use regular credentials
                 credentials = source_creds
-        except Exception:
+        except Exception as adc_error:
+            logger.warning(
+                "Application Default Credentials failed (%s); falling back to "
+                "whichever account the gcloud CLI is logged in to. Set "
+                "credentials_provider to rule out fallbacks.",
+                type(adc_error).__name__,
+            )
             credentials = None
 
         # Fallback: ask gcloud to mint an access token
@@ -299,6 +316,10 @@ def get_credentials(
                     "not found" in error_str or "gaia id not found" in error_str
                 ):
                     # Service account doesn't exist, try without impersonation
+                    logger.warning(
+                        "Service account impersonation via gcloud failed (not "
+                        "found); using the gcloud account's own identity instead."
+                    )
                     token_sa_email = None
                     try:
                         token = subprocess.check_output(
@@ -342,6 +363,8 @@ def create_client(
     api_version: str = "v1beta1",
     auto_reauth: bool = False,
     request_timeout: Optional[int] = 1200,
+    *,
+    credentials_provider: Optional[CredentialsProvider] = None,
 ) -> genai.Client:
     """
     Create and return a genai.Client with appropriate authentication
@@ -356,6 +379,9 @@ def create_client(
         api_version: API version (default: "v1beta1")
         auto_reauth: If True, automatically attempt re-authentication on failure
         request_timeout: Request timeout in seconds (default: 1200)
+        credentials_provider: Zero-argument callable returning google-auth
+            credentials. When given, they are the only identity used (see
+            ``GreyCloudConfig.credentials_provider``)
 
     Returns:
         Authenticated genai.Client instance
@@ -363,14 +389,15 @@ def create_client(
     Raises:
         FileNotFoundError: If API key file not found when use_api_key=True
         ImportError: If google-auth not available and not using API key
-        RuntimeError: If authentication fails
+        RuntimeError: If authentication fails (``CredentialsProviderError``
+            when it was the credentials_provider)
     """
     # The endpoint follows the configured location by default. The
     # pre-0.4.3 behavior of always using the global host silently overrode
     # LOCATION on every model request, which is a data-residency violation
     # for regional/multi-regional locations. An explicit non-default
     # endpoint (GreyCloudConfig.endpoint) is still honored as-is.
-    if endpoint in ("", _GLOBAL_ENDPOINT):
+    if (endpoint or "").rstrip("/") in ("", _GLOBAL_ENDPOINT):
         endpoint = endpoint_for_location(location)
 
     timeout_ms = (request_timeout * 1000) if request_timeout else None
@@ -380,35 +407,85 @@ def create_client(
         timeout=timeout_ms,
     )
 
-    if use_api_key:
-        api_key = get_credentials(
-            project_id=project_id,
-            sa_email=sa_email,
-            use_api_key=True,
-            api_key_file=api_key_file,
-            auto_reauth=auto_reauth,
-        )
-
-        return genai.Client(
-            vertexai=True,
-            api_key=api_key,
-            project=project_id,
-            location=location,
-            http_options=http_options,
-        )
+    credentials: Any
+    if credentials_provider is not None:
+        if use_api_key or sa_email:
+            raise ValueError(
+                "credentials_provider cannot be combined with use_api_key or sa_email"
+            )
+        # The only identity: a failure raises instead of trying another one.
+        credentials = ProvidedCredentials(credentials_provider)
     else:
         credentials = get_credentials(
             project_id=project_id,
             sa_email=sa_email,
-            use_api_key=False,
+            use_api_key=use_api_key,
             api_key_file=api_key_file,
             auto_reauth=auto_reauth,
         )
 
+    if use_api_key:
         return genai.Client(
             vertexai=True,
-            credentials=credentials,
+            api_key=credentials,
             project=project_id,
             location=location,
             http_options=http_options,
         )
+
+    client = genai.Client(
+        vertexai=True,
+        credentials=credentials,
+        project=project_id,
+        location=location,
+        http_options=http_options,
+    )
+    _CLIENT_CREDENTIALS[client] = credentials
+    return client
+
+
+# Credentials each client was created with, so the storage client can use the
+# same identity without reading the SDK's private attributes.
+_CLIENT_CREDENTIALS: "weakref.WeakKeyDictionary[genai.Client, Any]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def credentials_for_client(client: Optional[genai.Client]) -> Any:
+    """Credentials :func:`create_client` gave ``client``, or None if unknown."""
+    return None if client is None else _CLIENT_CREDENTIALS.get(client)
+
+
+def renew_if_same_token(client: genai.Client, refused: Any) -> None:
+    """After a rebuild, do not resend the token the server just refused.
+
+    A credentials provider may return one shared object that still holds it.
+    """
+    creds = credentials_for_client(client)
+    if (
+        isinstance(creds, ProvidedCredentials)
+        and creds is not refused
+        and creds.token is not None
+        and creds.token == getattr(refused, "token", None)
+    ):
+        creds.reject_token()
+
+
+def client_kwargs(config: Any, **overrides: Any) -> Dict[str, Any]:
+    """:func:`create_client` arguments for a ``GreyCloudConfig``."""
+    kwargs: Dict[str, Any] = {
+        "project_id": config.project_id,
+        "location": config.location,
+        "sa_email": config.sa_email,
+        "use_api_key": config.use_api_key,
+        "api_key_file": config.api_key_file,
+        "endpoint": config.endpoint,
+        "api_version": config.api_version,
+        "auto_reauth": config.auto_reauth,
+        "request_timeout": config.request_timeout,
+    }
+    provider = getattr(config, "credentials_provider", None)
+    if provider is not None:
+        kwargs["credentials_provider"] = provider
+    kwargs.update(overrides)
+    return kwargs

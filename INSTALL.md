@@ -51,7 +51,7 @@ pip install dist/greycloud-<version>.tar.gz
 pip install git+https://github.com/jbff/greycloud.git
 
 # Install with specific branch/tag
-pip install git+https://github.com/jbff/greycloud.git@v0.5.0
+pip install git+https://github.com/jbff/greycloud.git@v0.7.0
 ```
 
 ## Development Setup
@@ -87,7 +87,7 @@ pytest --cov=greycloud --cov-report=html
 
 After installation, verify it works:
 
-```python
+```bash
 python -c "from greycloud import GreyCloudConfig, GreyCloudClient, GreyCloudBatch; print('GreyCloud installed successfully!')"
 ```
 

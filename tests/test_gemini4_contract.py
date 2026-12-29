@@ -290,6 +290,7 @@ class TestGemini4ConfigContract:
                 == "HARM_CATEGORY_DANGEROUS_CONTENT"
             )
 
+    @patch("greycloud.auth.get_credentials", new=MagicMock())
     @patch("greycloud.batch.GCS_AVAILABLE", True)
     def test_argon_batch_serialization_omits_sampling_and_penalties(self, argon_config):
         """Batch JSONL generator omits sampling and penalty fields for Gemini 4."""

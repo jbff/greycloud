@@ -2,10 +2,18 @@
 
 import json
 import pytest
+from google.auth.credentials import AnonymousCredentials
 from unittest.mock import patch, MagicMock
 from google.genai import types
 from greycloud.batch import GreyCloudBatch
 from greycloud.config import GreyCloudConfig
+
+
+@pytest.fixture(autouse=True)
+def _resolved_credentials():
+    """Storage credentials for tests that stub out create_client."""
+    with patch("greycloud.auth.get_credentials", return_value=AnonymousCredentials()):
+        yield
 
 
 class TestGreyCloudBatch:

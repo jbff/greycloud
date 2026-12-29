@@ -4,7 +4,7 @@ Configuration class for GreyCloud module
 
 import os
 import re
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable, Tuple
 from dataclasses import dataclass, field
 
 # Match a model name: the family/codename must start the final path segment
@@ -23,6 +23,18 @@ def is_gemini_4(model: str) -> bool:
     # earlier in the path (project, location, endpoint id) is not the model.
     name = model.strip().rstrip("/").rsplit("/", 1)[-1]
     return bool(_GEMINI_4_PATTERN.search(name))
+
+
+# Models Google documents as accepting thinking level XHIGH on Vertex.
+_XHIGH_PATTERN = re.compile(r"^gemini-4-(?:hydrogen|neon)(?:$|[-._])", re.IGNORECASE)
+
+
+def gemini_4_thinking_levels(model: Optional[str]) -> Tuple[str, ...]:
+    """Thinking levels a Gemini 4 model accepts on Vertex AI."""
+    name = (model or "").strip().rstrip("/").rsplit("/", 1)[-1]
+    if _XHIGH_PATTERN.match(name):
+        return ("LOW", "MEDIUM", "HIGH", "XHIGH")
+    return ("LOW", "MEDIUM", "HIGH")
 
 
 def content_text_chars(contents: Any) -> int:
@@ -105,6 +117,18 @@ class GreyCloudConfig:
     # var or auto_reauth=True. Always off under pytest.
     auto_reauth: bool = field(default_factory=lambda: _env_bool("AUTO_REAUTH"))
 
+    # Caller-supplied credentials: a zero-argument callable returning
+    # google-auth credentials, e.g.
+    #     lambda: service_account.Credentials.from_service_account_file(path)
+    # Used by every client (generation, grounding, batch, storage, cache) and
+    # called again when credentials must be renewed, so read the key inside
+    # the callable. May be called from worker threads. The credentials it
+    # returns are the only identity used: no ADC, impersonation or gcloud.
+    # Hidden from repr: a partial's repr would show its arguments.
+    credentials_provider: Optional[Callable[[], Any]] = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+
     # Model configuration
     # Default to a generally available Gemini 3 flash model.
     # You can override this per-request when calling GreyCloudClient.
@@ -165,7 +189,7 @@ class GreyCloudConfig:
     extractive_content_spec: bool = False
 
     # Thinking config
-    # "LOW", "MEDIUM" or "HIGH". When None:
+    # "LOW", "MEDIUM" or "HIGH" (plus "XHIGH" where the model has it). When None:
     #   * non-Gemini-4 models: no thinking config is sent (server default);
     #   * Gemini 4 models: GreyCloud sends thinking_level=MEDIUM, which
     #     overrides any per-model server default (some Gemini 4 SKUs default
@@ -251,6 +275,27 @@ class GreyCloudConfig:
                 raise TypeError(
                     f"{bool_field} must be a bool; got {type(value).__name__}"
                 )
+        if self.credentials_provider is not None:
+            if not callable(self.credentials_provider):
+                # Name the type only: the value could be a key.
+                raise TypeError(
+                    "credentials_provider must be a callable returning "
+                    "google-auth credentials; got "
+                    f"{type(self.credentials_provider).__name__}"
+                )
+            if self.use_api_key:
+                raise ValueError(
+                    "credentials_provider and use_api_key=True are mutually "
+                    "exclusive (is USE_API_KEY set in the environment?)"
+                )
+            if self.sa_email:
+                raise ValueError(
+                    "credentials_provider and sa_email are mutually exclusive: "
+                    "provided credentials are used as they are, without "
+                    "impersonation. Pass sa_email=None if SA_EMAIL is set in "
+                    "the environment."
+                )
+
         # include_thoughts is tri-state: None means "unset" (non-G4 sends no
         # field; G4 resolves to True), True/False must still be a real bool.
         include_thoughts_value = getattr(self, "include_thoughts")

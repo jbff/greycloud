@@ -22,8 +22,10 @@ except ImportError:
     storage = None  # type: ignore[assignment]
     GCS_AVAILABLE = False
 
-from .config import GreyCloudConfig, is_gemini_4
-from .auth import create_client, get_credentials
+from . import auth as _auth
+from .auth import client_kwargs, create_client
+from .config import GreyCloudConfig, gemini_4_thinking_levels, is_gemini_4
+from .credentials import ProvidedCredentials
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,8 @@ _SDK_ONLY_FIELDS = {
     "automaticContinuation",
     "shouldReturnHttpResponse",
     "labels",
+    # No documented Vertex request format; see greycloud.cache_control.
+    "cacheControl",
 }
 
 
@@ -134,17 +138,7 @@ class GreyCloudBatch:
     def client(self) -> genai.Client:
         """Get the authenticated client"""
         if self._client is None:
-            self._client = create_client(
-                project_id=self.config.project_id,
-                location=self.config.location,
-                sa_email=self.config.sa_email,
-                use_api_key=self.config.use_api_key,
-                api_key_file=self.config.api_key_file,
-                endpoint=self.config.endpoint,
-                api_version=self.config.api_version,
-                auto_reauth=self.config.auto_reauth,
-                request_timeout=self.config.request_timeout,
-            )
+            self._client = create_client(**client_kwargs(self.config))
         return self._client
 
     @property
@@ -152,15 +146,7 @@ class GreyCloudBatch:
         """Get batch client (uses global location)"""
         if self._batch_client is None:
             self._batch_client = create_client(
-                project_id=self.config.project_id,
-                location=self.config.batch_location,  # Batch jobs require global
-                sa_email=self.config.sa_email,
-                use_api_key=self.config.use_api_key,
-                api_key_file=self.config.api_key_file,
-                endpoint=self.config.endpoint,
-                api_version=self.config.api_version,
-                auto_reauth=self.config.auto_reauth,
-                request_timeout=self.config.request_timeout,
+                **client_kwargs(self.config, location=self.config.batch_location)
             )
         return self._batch_client
 
@@ -187,16 +173,21 @@ class GreyCloudBatch:
     def _resolve_credentials(self):
         """google-auth credentials GreyCloud resolved for this config.
 
-        Reuses the credentials inside the genai client (so SA impersonation
-        and the gcloud fallback apply to GCS too) and resolves them directly
-        if the SDK does not expose them. Before 0.6.0 this read
-        ``genai.Client._credentials``, which in google-genai 2.34 is not the
-        google-auth credentials, so GCS silently fell back to plain ADC.
+        Reuses the credentials the genai client was created with, so GCS
+        always runs as the same identity as generation. Only a client that
+        ``create_client`` did not build has none on record; then they are
+        resolved the same way ``create_client`` would.
         """
-        api_client = getattr(self.client, "_api_client", None)
-        credentials = getattr(api_client, "_credentials", None)
+        credentials = _auth.credentials_for_client(self.client)
         if credentials is None:
-            credentials = get_credentials(
+            if self.config.credentials_provider is not None:
+                return ProvidedCredentials(self.config.credentials_provider)
+            logger.warning(
+                "The genai client was not created by GreyCloud, so its "
+                "credentials are unknown; Cloud Storage uses the credentials "
+                "GreyCloud resolves for this config, which can be another identity"
+            )
+            credentials = _auth.get_credentials(
                 project_id=self.config.project_id,
                 sa_email=self.config.sa_email,
                 use_api_key=False,
@@ -427,6 +418,11 @@ class GreyCloudBatch:
                 dumped = _to_jsonable(cfg)
                 for key in list(dumped):
                     if key in _SDK_ONLY_FIELDS:
+                        if key == "cacheControl":
+                            logger.warning(
+                                "cache_control is not supported for Vertex batch "
+                                "requests and was dropped; cache writes may be billed."
+                            )
                         dumped.pop(key)
                     elif key in _REQUEST_LEVEL_FIELDS:
                         value = dumped.pop(key)
@@ -490,6 +486,8 @@ class GreyCloudBatch:
         """Apply the Gemini 4 parameter rules to a generationConfig dict."""
         if not gemini_4:
             return
+        allowed_levels = gemini_4_thinking_levels(effective_model)
+        choices = ", ".join(allowed_levels)
         for key in ("cachedContent", "cached_content"):
             if cfg_dict.pop(key, None):
                 raise ValueError(
@@ -527,19 +525,19 @@ class GreyCloudBatch:
                     continue
                 # Same validation/normalization as the client builders: enum
                 # values resolve via .value, MINIMAL is rejected, and only
-                # LOW/MEDIUM/HIGH survive (uppercased, caller's key spelling).
+                # the model's levels survive (uppercased, caller's key spelling).
                 if hasattr(level, "value"):
                     level = level.value
                 level_str = str(level).upper()
                 if level_str == "MINIMAL":
                     raise ValueError(
                         "Gemini 4 does not support thinking_level='MINIMAL'; "
-                        "choose from LOW, MEDIUM, HIGH."
+                        f"choose from {choices}."
                     )
-                if level_str not in ("LOW", "MEDIUM", "HIGH"):
+                if level_str not in allowed_levels:
                     raise ValueError(
                         f"Invalid thinking_level '{level_str}' for Gemini 4; "
-                        "choose from LOW, MEDIUM, HIGH."
+                        f"choose from {choices}."
                     )
                 tc[level_key] = level_str
             cfg_dict[tc_key] = tc
@@ -662,15 +660,7 @@ class GreyCloudBatch:
                     monitor_client = monitor_clients.get(location)
                     if monitor_client is None:
                         monitor_client = create_client(
-                            project_id=self.config.project_id,
-                            location=location,
-                            sa_email=self.config.sa_email,
-                            use_api_key=self.config.use_api_key,
-                            api_key_file=self.config.api_key_file,
-                            endpoint=self.config.endpoint,
-                            api_version=self.config.api_version,
-                            auto_reauth=self.config.auto_reauth,
-                            request_timeout=self.config.request_timeout,
+                            **client_kwargs(self.config, location=location)
                         )
                         monitor_clients[location] = monitor_client
                     batch_job_updated = monitor_client.batches.get(name=job_name)

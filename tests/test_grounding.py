@@ -903,7 +903,7 @@ class TestASearchSources:
 
     @pytest.mark.asyncio
     async def test_network_error_returns_empty(self, grounding_config):
-        import httpx
+        import httpx2 as httpx
 
         async def boom(*args, **kwargs):
             raise httpx.ConnectError("down")

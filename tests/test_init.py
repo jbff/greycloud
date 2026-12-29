@@ -12,7 +12,7 @@ class TestPackageInit:
 
     def test_version(self):
         """Test package version"""
-        assert __version__ == "0.6.1"
+        assert __version__ == "0.7.0"
 
     def test_py_typed_marker_is_packaged(self):
         """PEP 561 marker ships with the package (declared in pyproject)."""
@@ -82,8 +82,43 @@ def test_google_genai_dependency_spec():
         data = tomllib.load(f)
     deps = data["project"]["dependencies"]
     genai_dep = next(d for d in deps if d.startswith("google-genai"))
-    assert ">=2.34.0" in genai_dep
-    assert "<3.0.0" in genai_dep
+    assert ">=3.9.0" in genai_dep
+    assert "<4.0.0" in genai_dep
+
+
+def test_every_third_party_import_is_declared():
+    """google-genai 3.x stopped installing httpx, which greycloud imported
+    without declaring. Anything imported directly must be a dependency."""
+    import ast
+    import sys
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent
+    declared = " ".join(
+        tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
+    )
+    distribution = {
+        "google.genai": "google-genai",
+        "google.auth": "google-auth",
+        "google.cloud": "google-cloud-storage",
+    }
+    for path in (root / "greycloud").glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module]
+                if node.module == "google":
+                    names = [f"google.{a.name}" for a in node.names]
+            else:
+                continue
+            for name in names:
+                top = name.split(".")[0]
+                if top in sys.stdlib_module_names:
+                    continue
+                key = ".".join(name.split(".")[:2]) if top == "google" else top
+                assert distribution.get(key, key) in declared, (path.name, name)
 
 
 class TestCILockGate:

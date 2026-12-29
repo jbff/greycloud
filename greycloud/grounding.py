@@ -21,13 +21,14 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
-import httpx
+import httpx2 as httpx
 import requests
 
 from .auth import get_credentials
 from .config import GreyCloudConfig
+from .credentials import ProvidedCredentials
 
 logger = logging.getLogger(__name__)
 
@@ -315,8 +316,9 @@ def _shape_results(data: dict, max_chars: int) -> List[GroundingSource]:
     return sources
 
 
-# Credentials reused across searches, keyed by (project_id, sa_email,
-# use_api_key, api_key_file). Guarded by a lock because sync searches can run
+# Credentials reused across searches, keyed by _credentials_cache_key. Ones
+# from a credentials_provider are kept on their config instead, so they can
+# never serve a config with a different provider. Guarded by a lock because sync searches can run
 # from several threads and async searches run _build_headers in a worker
 # thread.
 _CREDENTIALS_CACHE: dict = {}
@@ -326,6 +328,73 @@ _CREDENTIALS_LOCK = threading.Lock()
 def _clear_credentials_cache() -> None:
     """Drop cached grounding credentials (tests, credential rotation)."""
     _CREDENTIALS_CACHE.clear()
+
+
+def _credentials_cache_key(config: GreyCloudConfig) -> tuple:
+    # get_credentials is part of the key because applications replace it to
+    # supply their own identity: credentials from one implementation must not
+    # be reused under another.
+    return (
+        getattr(config, "project_id", ""),
+        getattr(config, "sa_email", None),
+        bool(getattr(config, "use_api_key", False)),
+        getattr(config, "api_key_file", "GOOGLE_CLOUD_API_KEY"),
+        get_credentials,
+    )
+
+
+def _forget_credentials(config: GreyCloudConfig) -> None:
+    """Drop the cached credentials for ``config`` after a 401."""
+    _CREDENTIALS_CACHE.pop(_credentials_cache_key(config), None)
+    slot = getattr(config, "_provided_grounding_credentials", None)
+    if slot is not None and slot.credentials is not None:
+        slot.credentials.reject_token()
+
+
+class _CredentialsSlot:
+    """Grounding credentials kept on a config that has its own provider.
+
+    Copies of the config (``copy``, ``deepcopy``, ``pickle``) start empty, so
+    a copy given another provider or key never reuses these.
+    """
+
+    def __init__(self) -> None:
+        self.provider: Optional[Callable] = None
+        self.credentials: Optional[ProvidedCredentials] = None
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        return (_CredentialsSlot, ())
+
+
+def _provided_headers(
+    config: GreyCloudConfig, provider: Callable
+) -> Tuple[Optional[dict], Optional[str]]:
+    """Headers from ``credentials_provider``; never any other identity.
+
+    Errors name only the exception type, so nothing from the key or the token
+    response can reach a log.
+    """
+    from google.auth.transport.requests import Request
+
+    try:
+        with _CREDENTIALS_LOCK:
+            slot = getattr(config, "_provided_grounding_credentials", None)
+            if slot is None:
+                slot = _CredentialsSlot()
+                setattr(config, "_provided_grounding_credentials", slot)
+            if slot.credentials is None or slot.provider is not provider:
+                slot.credentials = ProvidedCredentials(provider)
+                slot.provider = provider
+            creds = slot.credentials
+        if not creds.valid:
+            creds.refresh(Request())
+        token = creds.token
+    except Exception as e:  # noqa: BLE001 - must never raise to the caller
+        return None, f"credentials_provider credentials failed: {type(e).__name__}"
+    return {
+        "Authorization": f"Bearer {token}",
+        "x-goog-user-project": getattr(config, "project_id", ""),
+    }, None
 
 
 def _build_headers(config: GreyCloudConfig) -> Tuple[Optional[dict], Optional[str]]:
@@ -339,13 +408,12 @@ def _build_headers(config: GreyCloudConfig) -> Tuple[Optional[dict], Optional[st
     Returns ``(headers, None)`` on success or ``(None, error_message)`` on
     failure; callers must treat the latter as a search failure and return ``[]``.
     """
+    provider = getattr(config, "credentials_provider", None)
+    if provider is not None:
+        return _provided_headers(config, provider)
+
     use_api_key = bool(getattr(config, "use_api_key", False))
-    cache_key = (
-        getattr(config, "project_id", ""),
-        getattr(config, "sa_email", None),
-        use_api_key,
-        getattr(config, "api_key_file", "GOOGLE_CLOUD_API_KEY"),
-    )
+    cache_key = _credentials_cache_key(config)
     creds = None if use_api_key else _CREDENTIALS_CACHE.get(cache_key)
     if creds is None:
         try:
@@ -587,6 +655,9 @@ def _search_sources_once(
                 if attempt < _MAX_ATTEMPTS - 1:
                     time.sleep(_BACKOFF_BASE_SECONDS * (2**attempt))
                 continue
+            if response.status_code == 401:
+                # Revoked or replaced credentials: load them again next time.
+                _forget_credentials(config)
             if response.status_code < 200 or response.status_code >= 300:
                 _log_search_http_error(
                     "search_sources",
@@ -733,6 +804,9 @@ async def _asearch_sources_once(
                 if attempt < _MAX_ATTEMPTS - 1:
                     await asyncio.sleep(_BACKOFF_BASE_SECONDS * (2**attempt))
                 continue
+            if response.status_code == 401:
+                # Revoked or replaced credentials: load them again next time.
+                _forget_credentials(config)
             if response.status_code < 200 or response.status_code >= 300:
                 _log_search_http_error(
                     "asearch_sources",

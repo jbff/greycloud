@@ -25,7 +25,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from greycloud import GreyCloudConfig, GreyCloudCache
-from google.genai import types
 
 
 def main():

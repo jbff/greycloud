@@ -15,10 +15,11 @@ GreyCloud wraps the lower-level `google-genai` client with:
 
 ## 1. What GreyCloud Does
 
-GreyCloud provides four main building blocks:
+GreyCloud provides five main building blocks:
 
 - `GreyCloudConfig` – configuration object populated from environment variables or code
 - `GreyCloudClient` – high-level client for content generation, streaming, token counting, and retries
+- `GreyCloudAsyncClient` – the same for async code, with RPM, TPM and concurrency limits
 - `GreyCloudCache` – context caching for cost-efficient repeated queries on the same content
 - `GreyCloudBatch` – helper for batch jobs and GCS-backed workflows
 
@@ -47,7 +48,7 @@ offers that GreyCloud does **not** implement:
   is the per-call ceiling and `GreyCloudConfig.request_timeout` (default
   20 minutes, applied by every client) bounds that one request.
   - **Automatic continuation is off by default** (`automatic_continuation=False`,
-    new in 0.6.0). `google-genai >= 2.34` otherwise re-sends a request
+    new in 0.6.0). `google-genai` otherwise re-sends a request
     whose response ends with `finish_reason=CONTINUATION` — streaming *and*
     non-streaming — turning one call into several billed requests that each
     get the full timeout and bypass the async rate limiter's accounting.
@@ -69,6 +70,7 @@ Using `google-genai` directly is flexible but verbose. GreyCloud focuses on **de
   - One function (`create_client` / `GreyCloudClient`) that:
     - Uses Application Default Credentials when available
     - Optionally impersonates a service account when `sa_email` is set
+    - Or uses only the credentials you supply (`credentials_provider`, see [§5.11](#511-supplying-your-own-credentials))
     - Falls back to `gcloud auth print-access-token` when needed
     - Supports API key authentication via a simple config flag
   - Clear error messages that point to:
@@ -100,13 +102,15 @@ Using `google-genai` directly is flexible but verbose. GreyCloud focuses on **de
       tri-state — unset sends no field on non-Gemini-4 models)
     - Per-request HTTP settings (`request_timeout`, `int >= 1`; new 0.5.0
       fields are keyword-only so pre-0.5 positional construction still maps)
+    - Caller-supplied credentials (`credentials_provider`, keyword-only; see
+      [§5.11](#511-supplying-your-own-credentials))
     - Vertex AI Search datastore + grounding mode (`"inject"` | `"tool"`)
     - Grounding skip threshold (`min_grounding_query_chars`)
     - Batch/GCS bucket settings
 
 - **Resilient generation**
   - `GreyCloudClient.generate_with_retry(...)` (and the async twin):
-    - Retries only transient failures: HTTP 408/429/5xx and connection
+    - Retries only transient failures: HTTP 408/429/5xx (not 504) and connection
       errors, with exponential backoff and jitter
     - Fails fast on everything a retry cannot fix — other 4xx (400, 403,
       404 for a model not served in your `LOCATION`, ...), request timeouts,
@@ -258,6 +262,19 @@ If you need access to candidate metadata, usage metrics, or safety ratings, you 
 for chunk in client.generate_content_stream(contents, return_chunks=True):
     # chunk is a google.genai.types.GenerateContentResponse object
     print(chunk.text, end="", flush=True)
+```
+
+To stop early, close the stream: `stream.close()`, or `await stream.aclose()` on the async client. The connection to Google is closed before that call returns, and on the async client the rate limiter slot is free again. Leaving an `async for` loop with `break` does not close the stream by itself, so wrap it in `contextlib.aclosing`:
+
+```python
+from contextlib import aclosing
+from greycloud import GreyCloudAsyncClient
+
+async def first_chunk(contents):
+    client = GreyCloudAsyncClient()
+    async with aclosing(client.generate_content_stream(contents)) as stream:
+        async for chunk in stream:
+            return chunk
 ```
 
 ### 5.4 Automatic Retry & Auth Recovery
@@ -576,9 +593,109 @@ client = create_client(
 
 Note: `create_client` never spawns an interactive `gcloud auth application-default login` unless you pass `auto_reauth=True` (or export `AUTO_REAUTH=1`) — see [§2](#2-why-use-greycloud-instead-of-google-genai-directly).
 
+### 5.11 Supplying your own credentials
+
+By default GreyCloud looks for credentials itself (Application Default
+Credentials, then the gcloud CLI). To decide the identity yourself, pass a
+callable:
+
+```python
+from google.oauth2 import service_account
+from greycloud import GreyCloudClient, GreyCloudConfig
+
+config = GreyCloudConfig(
+    project_id="my-project",
+    location="us",
+    credentials_provider=lambda: (
+        service_account.Credentials.from_service_account_file("/run/secrets/sa.json")
+    ),
+)
+client = GreyCloudClient(config)
+```
+
+- It covers generation, token counting, grounding, batch, storage and cache
+  clients. GreyCloud adds the `cloud-platform` scope if the credentials need one.
+- It is the only identity used. If the callable fails or returns something
+  else, `greycloud.errors.CredentialsProviderError` is raised; ADC,
+  impersonation and gcloud are never tried. Combining it with `use_api_key` or
+  `sa_email` is an error.
+- It is called again when credentials stop working, so read the key *inside*
+  the callable: a replaced key file then works without a restart. It may be
+  called from worker threads.
+- A token the server refuses with a 401 before it expires is replaced at once
+  for generation, on the next search for grounding, and by google-auth for
+  storage. Batch and cache clients have no retry loop and keep such a token
+  until it expires (about an hour); create a new `GreyCloudBatch` or
+  `GreyCloudCache` to replace it sooner.
+- The callable's own error text is withheld from messages and logs because it
+  can quote the key. Log inside the callable if you need the details.
+
+See `examples/own_credentials.py` for a complete script.
+
+### 5.12 Turning off Cache Writes per Request
+
+`disable_cache_writes=True` works on `generate_content`,
+`generate_content_stream` and `generate_with_retry` of both clients:
+
+```python
+client.generate_with_retry(contents, model="gemini-4-hydrogen", disable_cache_writes=True)
+```
+
+**It has no effect on Vertex AI yet.** google-genai (through 3.12.0) refuses
+the field on Vertex clients and Google documents no Vertex request format, so
+the request is sent without it, one warning per model is logged, and you pay
+for any cache writes. GreyCloud checks the installed SDK rather than a version
+number: once an SDK release sends the field on Vertex, the option takes effect
+for Gemini 4 Hydrogen and later without a GreyCloud update.
+`greycloud.cache_control.cache_write_opt_out_supported(model)` reports whether
+it does, without a network call. If Google documents a request field first, send
+it yourself with `http_options={"extra_body": {...}}`.
+
 ---
 
 ## Release Notes
+
+### 0.7.0
+
+**Requires `google-genai` 3.9+ (`>=3.9.0,<4.0.0`).** Stay on
+`greycloud<0.7` for google-genai 2.x. No documented name, signature or
+default was removed or changed.
+
+- **HTTP client**: google-genai 3.x uses `httpx2` instead of `httpx` and no
+  longer installs `httpx`. Code of yours that catches `httpx` exceptions from
+  GreyCloud calls must catch the `httpx2` ones. GreyCloud now declares
+  `httpx2` and `requests`, which it imports directly.
+- **TLS certificates**: `httpx2` verifies against the operating system's
+  certificate store instead of `certifi`, unless `SSL_CERT_FILE` or
+  `SSL_CERT_DIR` is set. Slim containers need the `ca-certificates` package.
+- New: `GreyCloudConfig.credentials_provider`, see
+  [§5.11](#511-supplying-your-own-credentials) and `examples/own_credentials.py`.
+- New: `disable_cache_writes=True` per request. Accepted now, effective once
+  Vertex AI supports it; see
+  [§5.12](#512-turning-off-cache-writes-per-request).
+- New: `thinking_level="XHIGH"` for `gemini-4-hydrogen` and `gemini-4-neon`,
+  the Gemini 4 models documented to accept it.
+- Closing a stream early (`aclose()` / `close()`) now closes the SDK stream and
+  its HTTP connection and frees the rate limiter slot before returning.
+- One attempt is one request even with `aiohttp` installed: google-genai
+  otherwise re-sends dropped async requests on its own, on top of `max_retries`.
+  An explicit `http_options.retry_options` still wins.
+- **HTTP 504 is no longer retried.** google-genai sends `request_timeout` to
+  the server as its deadline, so a 504 is a timed-out generation, and retrying
+  ran and could bill it again. Other 5xx, 408 and 429 are retried as before.
+- A read timeout is no longer retried when the call was made inside an `except`
+  block handling another error, such as falling back to a second model after a
+  503. google-auth's `TimeoutError` counts as a timeout too.
+- An auth rebuild no longer closes the connection of a sync request or stream
+  still running on the old client.
+- Batch storage uses the credentials its client was created with, without
+  reading google-genai private attributes. Grounding no longer reuses cached
+  credentials after `get_credentials` was replaced, and drops them on a 401.
+- Falling back from Application Default Credentials to the gcloud CLI, or from
+  a missing impersonated account to the source identity, now logs a warning.
+  The fallbacks themselves are unchanged.
+- `endpoint="https://aiplatform.googleapis.com/"` with a trailing slash follows
+  `location` like the default does, instead of pinning the global endpoint.
 
 ### 0.6.0
 
@@ -673,15 +790,17 @@ All usage and configuration details are documented in this `README.md`. For addi
 
 - `examples/simple.py` – minimal content-generation script.
 - `examples/caching.py` – context caching for cost-efficient repeated queries.
-- `examples/grounding.py` – Vertex AI Search grounding and the `on_grounding`
-  callback.
+- `examples/grounding.py` – Vertex AI Search grounding, in inject and tool mode.
+- `examples/own_credentials.py` – service account key file through
+  `credentials_provider`, `disable_cache_writes`, and stopping a stream early.
 
 ## Requirements
 
 - Python 3.11+
 - Google Cloud Project with Vertex AI enabled
-- `google-genai` package (installed with `greycloud`)
+- `google-genai` 3.9 or later, below 4 (installed with `greycloud`)
 - `google-auth` package (installed with `greycloud`, for OAuth)
+- `httpx2` and `requests` packages (installed with `greycloud`)
 - `google-cloud-storage` package (installed with `greycloud`; only needed if you use batch/GCS helpers)
 
 ---

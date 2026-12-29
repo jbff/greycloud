@@ -17,10 +17,18 @@ from typing import Callable, List, Optional, Dict, Any, AsyncGenerator, Union
 from google import genai
 from google.genai import types
 
-from .config import GreyCloudConfig, is_gemini_4, content_text_chars
-from .auth import create_client, _auto_reauth_allowed
+from ._streams import aclose_stream
+from .config import GreyCloudConfig, content_text_chars
+from .auth import (
+    client_kwargs,
+    create_client,
+    credentials_for_client,
+    renew_if_same_token,
+    _auto_reauth_allowed,
+)
 from .errors import is_auth_error, is_retryable_error
-from .client import _warn_if_continuation
+from .client import _single_sdk_attempt, _warn_if_continuation
+from .generation_config import GenerateConfigMixin
 from .rate_limiter import VertexRateLimiter
 from .grounding import (
     GroundingSource,
@@ -32,7 +40,7 @@ from .grounding import (
 logger = logging.getLogger(__name__)
 
 
-class GreyCloudAsyncClient:
+class GreyCloudAsyncClient(GenerateConfigMixin):
     """Async client for rate-limited Vertex AI / GenAI content generation."""
 
     def __init__(
@@ -46,17 +54,7 @@ class GreyCloudAsyncClient:
         self.rate_limiter = VertexRateLimiter(
             rpm=rpm, tpm=tpm, max_concurrency=max_concurrency
         )
-        self._client: genai.Client = create_client(
-            project_id=self.config.project_id,
-            location=self.config.location,
-            sa_email=self.config.sa_email,
-            use_api_key=self.config.use_api_key,
-            api_key_file=self.config.api_key_file,
-            endpoint=self.config.endpoint,
-            api_version=self.config.api_version,
-            auto_reauth=self.config.auto_reauth,
-            request_timeout=self.config.request_timeout,
-        )
+        self._client: genai.Client = create_client(**client_kwargs(self.config))
 
     @property
     def client(self) -> genai.Client:
@@ -70,7 +68,7 @@ class GreyCloudAsyncClient:
         Returns:
             bool: True if re-authentication succeeded, False otherwise
         """
-        if self.config.use_api_key:
+        if self.config.use_api_key or self.config.credentials_provider is not None:
             return False
 
         # Interactive login is opt-in and never permitted under pytest —
@@ -125,17 +123,10 @@ class GreyCloudAsyncClient:
 
     def _recreate_client(self) -> None:
         """Install a freshly authenticated client (never interactive)."""
-        self._client = create_client(
-            project_id=self.config.project_id,
-            location=self.config.location,
-            sa_email=self.config.sa_email,
-            use_api_key=self.config.use_api_key,
-            api_key_file=self.config.api_key_file,
-            endpoint=self.config.endpoint,
-            api_version=self.config.api_version,
-            auto_reauth=False,
-            request_timeout=self.config.request_timeout,
-        )
+        refused = credentials_for_client(self._client)
+        client = create_client(**client_kwargs(self.config, auto_reauth=False))
+        renew_if_same_token(client, refused)
+        self._client = client
 
     async def _recover_from_auth_error(self) -> bool:
         """Rebuild credentials after an auth failure; True on a fresh client."""
@@ -150,7 +141,11 @@ class GreyCloudAsyncClient:
             # event loop.
             await asyncio.to_thread(self._recreate_client)
             return True
-        except Exception:
+        except Exception as e:
+            logger.warning(
+                "Rebuilding the client after an auth error failed: %s",
+                type(e).__name__,
+            )
             return False
 
     async def _handle_attempt_error(
@@ -174,6 +169,13 @@ class GreyCloudAsyncClient:
             if attempt >= max_retries:
                 if recovered:
                     raise e
+                if self.config.credentials_provider is not None:
+                    raise RuntimeError(
+                        "Authentication failed with the credentials from "
+                        f"credentials_provider after {max_retries + 1} attempts, "
+                        "and they could not be reloaded. No other credentials "
+                        "were tried."
+                    ) from e
                 raise RuntimeError(
                     f"Authentication error detected and automatic re-authentication failed after {max_retries + 1} attempts. "
                     "Interactive re-login is disabled (auto_reauth=False, AUTO_REAUTH unset, or running under pytest). "
@@ -252,32 +254,6 @@ class GreyCloudAsyncClient:
         if isinstance(total, int) and not isinstance(total, bool) and total > 0:
             return total
         return None
-
-    def _build_tools(self) -> List[types.Tool]:
-        """Build tools list based on configuration.
-
-        The ``tools.retrieval.vertexAiSearch`` tool is only included in
-        ``grounding_mode == "tool"`` (the legacy escape hatch). In the default
-        ``"inject"`` mode the retrieval tool is dropped: grounding is performed
-        by an explicit Discovery Engine search whose results are injected into
-        the prompt (see ``_apply_grounding_async``).
-        """
-        tools = []
-        if (
-            self.config.use_vertex_ai_search
-            and self.config.vertex_ai_search_datastore
-            and self.config.grounding_mode == "tool"
-        ):
-            tools.append(
-                types.Tool(
-                    retrieval=types.Retrieval(
-                        vertex_ai_search=types.VertexAISearch(
-                            datastore=self.config.vertex_ai_search_datastore
-                        )
-                    )
-                )
-            )
-        return tools
 
     @staticmethod
     def _last_user_query(
@@ -406,328 +382,6 @@ class GreyCloudAsyncClient:
         )
         return new_contents
 
-    def _build_generate_config(
-        self,
-        model: Optional[str] = None,
-        system_instruction: Optional[str] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        max_output_tokens: Optional[int] = None,
-        safety_settings: Optional[List[Dict[str, Any]]] = None,
-        tools: Optional[List[types.Tool]] = None,
-        thinking_level: Optional[str] = None,
-        cached_content: Optional[str] = None,
-        request_timeout: Optional[int] = None,
-        http_options: Optional[types.HttpOptions] = None,
-        **kwargs,
-    ) -> types.GenerateContentConfig:
-        """Build GenerateContentConfig from parameters and config defaults."""
-        effective_model = model or self.config.model
-        gemini_4 = is_gemini_4(effective_model)
-
-        # Handle request_timeout / http_options
-        if request_timeout is None and "request_timeout" in kwargs:
-            request_timeout = kwargs.pop("request_timeout")
-        # Same rules as GreyCloudConfig: int (never bool), >= 1. A bad
-        # per-call value must fail before any API/grounding work.
-        if request_timeout is not None:
-            if not isinstance(request_timeout, int) or isinstance(
-                request_timeout, bool
-            ):
-                raise TypeError(
-                    f"request_timeout must be an int; got "
-                    f"{type(request_timeout).__name__}"
-                )
-            if request_timeout < 1:
-                raise ValueError("request_timeout must be >= 1")
-        final_http_options = http_options
-        # Coerce REST-style dict options before any merge: dicts have no
-        # model_copy and would crash (or pass raw) below.
-        if final_http_options is not None and isinstance(final_http_options, dict):
-            final_http_options = types.HttpOptions(**final_http_options)
-        if request_timeout is not None:
-            timeout_ms = request_timeout * 1000
-            if final_http_options is not None:
-                # Merge: keep caller headers/retry_options while applying the
-                # per-call deadline.
-                final_http_options = final_http_options.model_copy(
-                    update={"timeout": timeout_ms}
-                )
-            else:
-                final_http_options = types.HttpOptions(timeout=timeout_ms)
-        elif final_http_options is None and "http_options" in kwargs:
-            final_http_options = kwargs.pop("http_options")
-            if isinstance(final_http_options, dict):
-                final_http_options = types.HttpOptions(**final_http_options)
-
-        if gemini_4:
-            # Check thinking budget in kwargs. None means "unset", so only a
-            # real value is rejected.
-            flat_budget = kwargs.pop("thinking_budget", None)
-            flat_budget_camel = kwargs.pop("thinkingBudget", None)
-            if flat_budget is not None or flat_budget_camel is not None:
-                raise ValueError(
-                    "Gemini 4 does not support thinking_budget; use thinking_level instead."
-                )
-
-            # Check and pop thinking_config / thinkingConfig in kwargs
-            # Always pop so config_dict.update(kwargs) can never overwrite the sanitized thinking_config!
-            tc_snake = kwargs.pop("thinking_config", None)
-            tc_camel = kwargs.pop("thinkingConfig", None)
-            if tc_snake is not None and tc_camel is not None:
-                # Pop both unconditionally, then name the conflict: letting
-                # the second spelling through yields pydantic's opaque
-                # extra_forbidden error instead.
-                raise ValueError(
-                    "Pass either thinking_config or thinkingConfig, not both: "
-                    "they are two spellings of the same option."
-                )
-            tc = tc_snake if tc_snake is not None else tc_camel
-
-            tc_thinking_level = None
-            if tc is not None:
-                if getattr(tc, "thinking_budget", None) is not None:
-                    raise ValueError(
-                        "Gemini 4 does not support thinking_budget; use thinking_level instead."
-                    )
-                if isinstance(tc, dict):
-                    if (
-                        tc.get("thinking_budget") is not None
-                        or tc.get("thinkingBudget") is not None
-                    ):
-                        raise ValueError(
-                            "Gemini 4 does not support thinking_budget; use thinking_level instead."
-                        )
-                    tc_thinking_level = tc.get("thinking_level") or tc.get(
-                        "thinkingLevel"
-                    )
-                else:
-                    tc_thinking_level = getattr(tc, "thinking_level", None)
-
-                # Validate tc_thinking_level if present
-                if tc_thinking_level is not None:
-                    chk_lvl = tc_thinking_level
-                    if hasattr(chk_lvl, "value"):
-                        chk_lvl = chk_lvl.value
-                    if str(chk_lvl).upper() == "MINIMAL":
-                        raise ValueError(
-                            "Gemini 4 does not support thinking_level='MINIMAL'; choose from LOW, MEDIUM, HIGH."
-                        )
-
-            # Check cached_content (snake_case kwarg and REST-style alias).
-            # Pop both unconditionally so neither can leak into config_dict.
-            kw_cached = kwargs.pop("cached_content", None)
-            kw_cached_camel = kwargs.pop("cachedContent", None)
-            effective_cached_content = cached_content or kw_cached or kw_cached_camel
-            if effective_cached_content:
-                raise ValueError(
-                    f"Model {effective_model} does not support explicit cached_content. "
-                    "Gemini 4 models rely entirely on automatic implicit durable caching in Vertex AI."
-                )
-
-            # Pop unsupported sampling & penalty parameters
-            kwargs.pop("frequency_penalty", None)
-            kwargs.pop("frequencyPenalty", None)
-            kwargs.pop("presence_penalty", None)
-            kwargs.pop("presencePenalty", None)
-            kwargs.pop("temperature", None)
-            kwargs.pop("top_p", None)
-            kwargs.pop("topP", None)
-            kwargs.pop("top_k", None)
-            kwargs.pop("topK", None)
-
-            # Thinking config for Gemini 4: defaults to MEDIUM, rejects MINIMAL
-            effective_thinking_level = thinking_level
-            if effective_thinking_level is None:
-                if "thinking_level" in kwargs:
-                    effective_thinking_level = kwargs.pop("thinking_level")
-                elif "thinkingLevel" in kwargs:
-                    # REST-style alias: honor it instead of dropping it.
-                    effective_thinking_level = kwargs.pop("thinkingLevel")
-            else:
-                kwargs.pop("thinking_level", None)
-                kwargs.pop("thinkingLevel", None)
-
-            if effective_thinking_level is None:
-                effective_thinking_level = tc_thinking_level
-            if effective_thinking_level is None:
-                effective_thinking_level = self.config.thinking_level or "MEDIUM"
-
-            if hasattr(effective_thinking_level, "value"):
-                effective_thinking_level = effective_thinking_level.value
-
-            level_str = str(effective_thinking_level).upper()
-            if level_str == "MINIMAL":
-                raise ValueError(
-                    "Gemini 4 does not support thinking_level='MINIMAL'; choose from LOW, MEDIUM, HIGH."
-                )
-            if level_str not in ("LOW", "MEDIUM", "HIGH"):
-                raise ValueError(
-                    f"Invalid thinking_level '{effective_thinking_level}' for Gemini 4; choose from LOW, MEDIUM, HIGH."
-                )
-
-            thinking_level_enum = getattr(types.ThinkingLevel, level_str, None)
-            # A caller-supplied include_thoughts (object or dict, camelCase or
-            # snake_case) wins; the config default applies only when the caller
-            # is silent.
-            # G4 new default: a None config default resolves to True.
-            caller_include_thoughts = (
-                True
-                if self.config.include_thoughts is None
-                else self.config.include_thoughts
-            )
-            if tc is not None:
-                if isinstance(tc, dict):
-                    ci = tc.get("include_thoughts")
-                    if ci is None:
-                        ci = tc.get("includeThoughts")
-                else:
-                    ci = getattr(tc, "include_thoughts", None)
-                if ci is not None:
-                    caller_include_thoughts = ci
-            thinking_cfg = types.ThinkingConfig(
-                thinking_level=thinking_level_enum or level_str,  # type: ignore[arg-type]
-                include_thoughts=caller_include_thoughts,
-            )
-
-            final_max_output_tokens = (
-                max_output_tokens
-                if max_output_tokens is not None
-                else self.config.max_output_tokens
-            )
-            final_safety_settings = (
-                safety_settings
-                if safety_settings is not None
-                else self.config.safety_settings
-            )
-            final_system_instruction = (
-                system_instruction
-                if system_instruction is not None
-                else self.config.system_instruction
-            )
-            final_tools = tools if tools is not None else self._build_tools()
-
-            safety_settings_list: Optional[List[types.SafetySetting]] = None
-            if final_safety_settings is not None:
-                safety_settings_list = []
-                for setting in final_safety_settings:
-                    if isinstance(setting, dict):
-                        safety_settings_list.append(
-                            types.SafetySetting(
-                                category=setting["category"],
-                                threshold=setting["threshold"],
-                            )
-                        )
-                    else:
-                        safety_settings_list.append(setting)
-
-            config_dict: Dict[str, Any] = {
-                "max_output_tokens": final_max_output_tokens,
-                "tools": final_tools,
-                "thinking_config": thinking_cfg,
-            }
-            if safety_settings_list is not None:
-                config_dict["safety_settings"] = safety_settings_list
-            if self.config.seed is not None:
-                config_dict["seed"] = self.config.seed
-            if final_system_instruction:
-                config_dict["system_instruction"] = [
-                    types.Part.from_text(text=final_system_instruction)
-                ]
-            if final_http_options is not None:
-                config_dict["http_options"] = final_http_options
-            config_dict["automatic_continuation"] = self.config.automatic_continuation
-            config_dict.update(kwargs)
-            return types.GenerateContentConfig(**config_dict)
-
-        # Non-Gemini 4: retain current behavior
-        final_temperature = (
-            temperature if temperature is not None else self.config.temperature
-        )
-        final_top_p = top_p if top_p is not None else self.config.top_p
-        final_max_output_tokens = (
-            max_output_tokens
-            if max_output_tokens is not None
-            else self.config.max_output_tokens
-        )
-        final_safety_settings = (
-            safety_settings
-            if safety_settings is not None
-            else self.config.safety_settings
-        )
-        final_system_instruction = (
-            system_instruction
-            if system_instruction is not None
-            else self.config.system_instruction
-        )
-        final_tools = tools if tools is not None else self._build_tools()
-        final_thinking_level = (
-            thinking_level if thinking_level is not None else self.config.thinking_level
-        )
-
-        safety_settings_list = None
-        if final_safety_settings is not None:
-            safety_settings_list = []
-            for setting in final_safety_settings:
-                if isinstance(setting, dict):
-                    safety_settings_list.append(
-                        types.SafetySetting(
-                            category=setting["category"],
-                            threshold=setting["threshold"],
-                        )
-                    )
-                else:
-                    safety_settings_list.append(setting)
-
-        config_dict = {
-            "temperature": final_temperature,
-            "top_p": final_top_p,
-            "max_output_tokens": final_max_output_tokens,
-            "tools": final_tools,
-        }
-        if safety_settings_list is not None:
-            config_dict["safety_settings"] = safety_settings_list
-        if self.config.seed is not None:
-            config_dict["seed"] = self.config.seed
-        if final_system_instruction:
-            config_dict["system_instruction"] = [
-                types.Part.from_text(text=final_system_instruction)
-            ]
-        if final_thinking_level:
-            # include_thoughts is only sent when the config explicitly opts
-            # in: a None config default restores the pre-0.5 field omission
-            # on non-Gemini-4 models.
-            tc_kwargs: Dict[str, Any] = {"thinking_level": final_thinking_level}
-            if self.config.include_thoughts is not None:
-                tc_kwargs["include_thoughts"] = self.config.include_thoughts
-            config_dict["thinking_config"] = types.ThinkingConfig(**tc_kwargs)
-        if cached_content:
-            config_dict["cached_content"] = cached_content
-        if final_http_options is not None:
-            config_dict["http_options"] = final_http_options
-        config_dict["automatic_continuation"] = self.config.automatic_continuation
-        config_dict.update(kwargs)
-        return types.GenerateContentConfig(**config_dict)
-
-    def _validate_generate_config(
-        self,
-        request_timeout: Optional[int],
-        generate_kwargs: Dict[str, Any],
-    ) -> None:
-        """Raise deterministic config errors before any API/grounding work.
-
-        ``generate_with_retry`` accepts the grounding options alongside the
-        generation options; drop those before building the config so only
-        real generation parameters are validated.
-        """
-        config_kwargs = {
-            key: value
-            for key, value in generate_kwargs.items()
-            if key
-            not in ("retry_unquoted", "grounding_query", "grounding", "on_grounding")
-        }
-        self._build_generate_config(request_timeout=request_timeout, **config_kwargs)
-
     async def generate_content(
         self,
         contents: List[types.Content],
@@ -745,6 +399,8 @@ class GreyCloudAsyncClient:
         grounding: bool = True,
         on_grounding: Optional[Callable[[List[GroundingSource]], None]] = None,
         request_timeout: Optional[int] = None,
+        *,
+        disable_cache_writes: bool = False,
         **kwargs,
     ) -> types.GenerateContentResponse:
         """Generate content with rate limiting.
@@ -768,6 +424,11 @@ class GreyCloudAsyncClient:
                 seconds. Validated like ``GreyCloudConfig.request_timeout``:
                 an int (never a bool) >= 1, rejected with TypeError/ValueError
                 before any API or grounding work.
+            disable_cache_writes: Ask Google not to write this request's prompt
+                to its cache (cached reads still apply). Where the installed
+                google-genai or the model cannot do that yet, the request is
+                sent without it and one warning is logged; see
+                :mod:`greycloud.cache_control`.
         """
         model_name = model or self.config.model
         # Build and validate the config BEFORE any grounding search: a config
@@ -783,6 +444,7 @@ class GreyCloudAsyncClient:
             thinking_level=thinking_level,
             cached_content=cached_content,
             request_timeout=request_timeout,
+            disable_cache_writes=disable_cache_writes,
             **kwargs,
         )
         contents = await self._apply_grounding_async(
@@ -795,10 +457,14 @@ class GreyCloudAsyncClient:
         )
         # Token estimate accounts for any injected grounding block.
         token_est = self._estimate_prompt_tokens(contents)
+        # Held for the whole request; see GreyCloudClient.generate_content.
+        client = self._client
         response = await self.rate_limiter.call_with_limits(
             token_est,
-            self._client.aio.models.generate_content(
-                model=model_name, contents=contents, config=config
+            client.aio.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=_single_sdk_attempt(config),
             ),
         )
         if not config.automatic_continuation:
@@ -829,6 +495,8 @@ class GreyCloudAsyncClient:
         return_events: bool = False,
         on_thought: Optional[Callable[[str], Any]] = None,
         request_timeout: Optional[int] = None,
+        *,
+        disable_cache_writes: bool = False,
         **kwargs,
     ) -> AsyncGenerator[
         Union[str, Dict[str, str], types.GenerateContentResponse], None
@@ -862,6 +530,11 @@ class GreyCloudAsyncClient:
                 seconds. Validated like ``GreyCloudConfig.request_timeout``:
                 an int (never a bool) >= 1, rejected with TypeError/ValueError
                 before any API or grounding work.
+            disable_cache_writes: Ask Google not to write this request's prompt
+                to its cache (cached reads still apply). Where the installed
+                google-genai or the model cannot do that yet, the request is
+                sent without it and one warning is logged; see
+                :mod:`greycloud.cache_control`.
         """
         model_name = model or self.config.model
         # Validate the config BEFORE grounding (a config error must never
@@ -880,6 +553,7 @@ class GreyCloudAsyncClient:
             thinking_level=thinking_level,
             cached_content=cached_content,
             request_timeout=request_timeout,
+            disable_cache_writes=disable_cache_writes,
             **kwargs,
         )
         contents = await self._apply_grounding_async(
@@ -900,9 +574,13 @@ class GreyCloudAsyncClient:
         # stream object (pre-0.6.0) let max_concurrency=1 run any number of
         # streams at once.
         async with self.rate_limiter.limits(token_est):
-            stream = await self._client.aio.models.generate_content_stream(
-                model=model_name, contents=contents, config=config
+            client = self._client
+            stream = await client.aio.models.generate_content_stream(
+                model=model_name,
+                contents=contents,
+                config=_single_sdk_attempt(config),
             )
+            failure: Optional[BaseException] = None
             try:
                 async for chunk in stream:
                     if not config.automatic_continuation:
@@ -976,9 +654,16 @@ class GreyCloudAsyncClient:
                                 yield {"text": text}
                             else:
                                 yield text
+            except BaseException as e:
+                failure = e
+                raise
             finally:
-                if total_tokens is not None and total_tokens > 0:
-                    await self.rate_limiter.reconcile_usage(token_est, total_tokens)
+                try:
+                    await aclose_stream(stream, failure)
+                finally:
+                    failure = None  # break the exception/frame cycle
+                    if total_tokens is not None and total_tokens > 0:
+                        await self.rate_limiter.reconcile_usage(token_est, total_tokens)
 
     async def count_tokens(
         self,
@@ -1034,7 +719,8 @@ class GreyCloudAsyncClient:
             request_timeout: Per-request timeout in seconds. Same validation
                 rules as the config: int (never bool), >= 1; bad values are
                 rejected on the call, before any retry backoff or search.
-            **generate_kwargs: Additional arguments for generate_content or generate_content_stream
+            **generate_kwargs: Additional arguments for generate_content or generate_content_stream,
+                including ``disable_cache_writes``
 
         Returns:
             GenerateContentResponse (if streaming=False) or AsyncGenerator (if streaming=True)
@@ -1130,16 +816,23 @@ class GreyCloudAsyncClient:
         tracked_on_thought = _tracked_on_thought if on_thought is not None else None
         for attempt in range(max_retries + 1):
             try:
-                async for chunk in self.generate_content_stream(
+                stream = self.generate_content_stream(
                     contents,
                     return_chunks=return_chunks,
                     return_events=return_events,
                     on_thought=tracked_on_thought,
                     request_timeout=request_timeout,
                     **generate_kwargs,
-                ):
-                    has_yielded = True
-                    yield chunk
+                )
+                try:
+                    async for chunk in stream:
+                        has_yielded = True
+                        yield chunk
+                finally:
+                    # Not left to garbage collection: closing it here releases
+                    # the SDK stream and the rate limiter slot before this
+                    # generator's own aclose() returns.
+                    await aclose_stream(stream)
                 return
             except Exception as e:
                 if has_yielded or thought_emitted:
